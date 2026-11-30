@@ -51,7 +51,8 @@ function ReplyQuote({ replyTo }: { replyTo: { sender_name: string; content: stri
 
 function AttachmentPreview({ attachments }: { attachments: any[] }) {
   const [lightbox, setLightbox] = useState<string | null>(null);
-  if (!attachments?.length) return null;
+  // Guard: jsonb fields can arrive as string scalars from agent-side inserts (seen 11/30 — 'a.map is not a function' crash)
+  if (!Array.isArray(attachments) || !attachments.length) return null;
   return (
     <>
     {lightbox && <ImageLightbox src={lightbox} onClose={() => setLightbox(null)} />}
