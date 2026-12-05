@@ -105,7 +105,12 @@ export function useVoiceRecorder(onText: (text: string) => void) {
     const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus'
       : MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4'
       : '';
-    const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    // 32kbps opus: a 20-min walkthrough ≈ 4.8MB (was ~10-15MB at the default
+    // adaptive bitrate — over the old 10MB proxy body limit, truncating the
+    // upload and killing transcription). 60 min still fits every limit.
+    const rec = mime
+      ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 32_000 })
+      : new MediaRecorder(stream, { audioBitsPerSecond: 32_000 });
     chunksRef.current = [];
     cancelledRef.current = false;
 
@@ -133,11 +138,12 @@ export function useVoiceRecorder(onText: (text: string) => void) {
         fd.append('audio', blob, `voice.${ext}`);
         fd.append('duration', durationSec.toFixed(1));
         // Hard client timeout — a hung request used to leave the mic button
-        // permanently disabled in the "transcribing" state.
+        // permanently disabled in the "transcribing" state. Long clips need
+        // proportionally more time server-side.
         const r = await fetch('/api/transcribe', {
           method: 'POST',
           body: fd,
-          signal: AbortSignal.timeout(50_000),
+          signal: AbortSignal.timeout(durationSec > 240 ? 110_000 : 50_000),
         });
         const d: { text?: string; error?: string } = await r.json().catch(() => ({}));
         if (r.ok) {

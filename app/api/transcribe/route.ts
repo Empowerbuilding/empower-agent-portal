@@ -73,7 +73,9 @@ export async function POST(req: NextRequest) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body,
-          signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+          // Long clips (>4 min) need more than the 20s short-clip budget —
+          // audio processing time scales with duration.
+          signal: AbortSignal.timeout(durationSec > 240 ? 45_000 : GEMINI_TIMEOUT_MS),
         }
       );
     } catch (e) {
