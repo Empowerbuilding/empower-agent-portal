@@ -157,16 +157,19 @@ const VOICE_NOTE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 async function purgeOldVoiceNotes(admin: ReturnType<typeof createAdminClient>) {
   const { data, error } = await admin.storage.from('voice-notes').list('', { limit: 1000 });
   if (error || !data) return;
+  // storage-js's FileObject typing varies by version — the REST response
+  // carries created/updated, but not every version types them. Treat loosely.
+  const objs = data as Array<{ name?: string; updated?: string | null; created?: string | null }>;
   const cutoff = Date.now() - VOICE_NOTE_RETENTION_MS;
-  const stale = data
+  const stale = objs
     .filter((o) => {
       // Path format is <epoch_ms>-<userId>-<duration>s.<ext> — name-parsed time
-      // is primary; storage `updated` is the fallback.
+      // is primary; storage `updated`/`created` is the fallback.
       const fromName = Number((o.name ?? '').split('-')[0]);
-      const t = fromName > 1e12 ? fromName : Date.parse(o.updated ?? '') || 0;
+      const t = fromName > 1e12 ? fromName : Date.parse(o.updated ?? o.created ?? '') || 0;
       return t > 0 && t < cutoff;
     })
-    .map((o) => o.name);
+    .map((o) => o.name as string);
   if (stale.length > 0) {
     const { error: delErr } = await admin.storage.from('voice-notes').remove(stale);
     if (!delErr) console.log(`[transcribe] purged ${stale.length} voice note(s) past 7-day retention`);
