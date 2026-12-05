@@ -161,9 +161,9 @@ async function purgeOldVoiceNotes(admin: ReturnType<typeof createAdminClient>) {
   const stale = data
     .filter((o) => {
       // Path format is <epoch_ms>-<userId>-<duration>s.<ext> — name-parsed time
-      // is primary; storage `created` is the fallback.
+      // is primary; storage `updated` is the fallback.
       const fromName = Number((o.name ?? '').split('-')[0]);
-      const t = fromName > 1e12 ? fromName : Date.parse(o.created ?? '') || 0;
+      const t = fromName > 1e12 ? fromName : Date.parse(o.updated ?? '') || 0;
       return t > 0 && t < cutoff;
     })
     .map((o) => o.name);
