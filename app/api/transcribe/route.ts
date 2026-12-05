@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient as createPortalClient } from '@/lib/supabase/server';
+import { createAdminClient } from '@/lib/supabase/admin';
 
 export const maxDuration = 60;
 
@@ -41,14 +42,40 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Audio too large (max 20 MB)' }, { status: 413 });
   }
 
+  const mimeType = audio.type?.split(';')[0] || 'audio/webm';
+  const raw = Buffer.from(await audio.arrayBuffer());
+
+  // Retention (Michael directive 2026-12-05): every voice recording is saved to
+  // the private `voice-notes` bucket for ≥7 days BEFORE transcription is
+  // attempted — a failed transcription can never lose the audio again. The
+  // 2026-12-04 S-26 20-min walkthrough died unrecoverable because nothing ever
+  // hit disk. Save failures are logged, never blocking transcription.
+  let savedPath: string | null = null;
+  try {
+    const admin = createAdminClient();
+    const ext = mimeType.includes('mp4') || mimeType.includes('m4a') ? 'm4a' : 'webm';
+    savedPath = `${Date.now()}-${user.id}-${Math.round(durationSec)}s.${ext}`;
+    const { error: upErr } = await admin.storage
+      .from('voice-notes')
+      .upload(savedPath, raw, { contentType: mimeType });
+    if (upErr) {
+      console.error('[transcribe] voice-note retention save failed:', upErr.message);
+      savedPath = null;
+    } else {
+      void purgeOldVoiceNotes(admin).catch(() => {});
+    }
+  } catch (e) {
+    console.error('[transcribe] voice-note retention threw:', e);
+    savedPath = null;
+  }
+
   const apiKey = process.env.GOOGLE_AI_STUDIO_KEY;
   if (!apiKey) {
     console.error('[transcribe] GOOGLE_AI_STUDIO_KEY not set');
-    return NextResponse.json({ error: 'Transcription failed' }, { status: 502 });
+    return NextResponse.json({ error: 'Transcription failed', savedPath }, { status: 502 });
   }
 
-  const mimeType = audio.type?.split(';')[0] || 'audio/webm';
-  const bytes = Buffer.from(await audio.arrayBuffer()).toString('base64');
+  const bytes = raw.toString('base64');
 
   const body = JSON.stringify({
     contents: [
@@ -115,12 +142,33 @@ export async function POST(req: NextRequest) {
           `[transcribe] rejected likely hallucination: ${words} words from ${durationSec}s clip ` +
           `(${(words / durationSec).toFixed(1)} wps): "${text.slice(0, 80)}…"`
         );
-        return NextResponse.json({ text: '' });
+        return NextResponse.json({ text: '', savedPath });
       }
     }
 
-    return NextResponse.json({ text });
+    return NextResponse.json({ text, savedPath });
   }
 
-  return NextResponse.json({ error: 'Transcription failed' }, { status: 502 });
+  return NextResponse.json({ error: 'Transcription failed', savedPath }, { status: 502 });
+}
+
+/** 7-day retention cleanup — opportunistic, runs after each successful save. */
+const VOICE_NOTE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+async function purgeOldVoiceNotes(admin: ReturnType<typeof createAdminClient>) {
+  const { data, error } = await admin.storage.from('voice-notes').list('', { limit: 1000 });
+  if (error || !data) return;
+  const cutoff = Date.now() - VOICE_NOTE_RETENTION_MS;
+  const stale = data
+    .filter((o) => {
+      // Path format is <epoch_ms>-<userId>-<duration>s.<ext> — name-parsed time
+      // is primary; storage `created` is the fallback.
+      const fromName = Number((o.name ?? '').split('-')[0]);
+      const t = fromName > 1e12 ? fromName : Date.parse(o.created ?? '') || 0;
+      return t > 0 && t < cutoff;
+    })
+    .map((o) => o.name);
+  if (stale.length > 0) {
+    const { error: delErr } = await admin.storage.from('voice-notes').remove(stale);
+    if (!delErr) console.log(`[transcribe] purged ${stale.length} voice note(s) past 7-day retention`);
+  }
 }

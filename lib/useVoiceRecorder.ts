@@ -145,13 +145,15 @@ export function useVoiceRecorder(onText: (text: string) => void) {
           body: fd,
           signal: AbortSignal.timeout(durationSec > 240 ? 110_000 : 50_000),
         });
-        const d: { text?: string; error?: string } = await r.json().catch(() => ({}));
+        const d: { text?: string; error?: string; savedPath?: string | null } = await r.json().catch(() => ({}));
         if (r.ok) {
           const text = (d.text ?? '').trim();
           if (text) onTextRef.current(text);
           else alert('No speech detected — try again.');
         } else {
-          alert(d.error ?? 'Transcription failed — try again.');
+          alert(d.savedPath
+            ? 'Transcription failed — your recording is saved (kept 7 days) and recoverable. Try again shortly.'
+            : d.error ?? 'Transcription failed — try again.');
         }
       } catch (e) {
         const timedOut = e instanceof DOMException && (e.name === 'TimeoutError' || e.name === 'AbortError');
