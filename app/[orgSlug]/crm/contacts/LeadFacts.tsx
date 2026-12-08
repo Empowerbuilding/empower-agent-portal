@@ -1,12 +1,13 @@
 'use client';
 
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import {
-  BUYING_SIGNAL_TOTAL,
   NOT_RATED_LABEL,
   getTierInfo,
   labelFor,
   readSalesBrainOutput,
+  signalWeight,
+  type BuyingSignal,
   type DesignConciergeFact,
   type LeadFactKind,
   type SalesBrainRun,
@@ -110,13 +111,46 @@ export interface BuyingSignalsCardProps {
 }
 
 /**
- * Facts card for the contact page: tier badge, "n of 5 buying signals", the five
- * form answers as chips, a finished Design Concierge, and the latest Sales Brain
+ * The budget as the caller put it into words, as Sales Brain wrote it down.
+ * A budget stated on a call replaces the form answer (Mitch, 12/7), so the exact
+ * words stay visible beside the budget chip.
+ */
+function StatedBudgetWords({ text }: { text: string }) {
+  return (
+    <span
+      style={{
+        padding: '3px 9px', borderRadius: 4, fontSize: 11,
+        background: 'var(--sidebar-bg)', border: '1px solid var(--border)',
+        color: 'var(--text)', fontStyle: 'italic', overflowWrap: 'anywhere', maxWidth: '100%',
+      }}
+    >
+      <span style={{ color: 'var(--muted)', fontStyle: 'normal' }}>In their words: </span>
+      {text}
+    </span>
+  );
+}
+
+/**
+ * "Buying signals: …" names each signal once. The stage signal counts twice
+ * toward the tier, so it is marked; a count of the chips would read too low.
+ */
+function buyingSignalsText(signals: BuyingSignal[]): string {
+  const names = signals.map(signal =>
+    signalWeight(signal.key) > 1 ? `${signal.label} (counts double)` : signal.label,
+  );
+  return `Buying signals: ${names.join(', ')}`;
+}
+
+/**
+ * Facts card for the contact page: tier badge, the buying signals by name, the
+ * five form answers as chips (with the caller's own budget wording beside the
+ * budget chip), a finished Design Concierge, and the latest graded Sales Brain
  * run when one exists.
  */
 export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = null, showFactChips = true }: BuyingSignalsCardProps) {
   const { tier, label, signals } = getTierInfo({ ...contact, design_concierge: designConcierge != null });
   const brain = salesBrainRun ? readSalesBrainOutput(salesBrainRun.output) : null;
+  const statedBudget = brain?.budgetStated ?? null;
 
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden', background: 'var(--surface)' }}>
@@ -124,16 +158,21 @@ export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = nu
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <TierBadge tier={tier} label={label} />
           <span style={{ fontSize: 13, color: 'var(--text)' }}>
-            <strong>{signals.length}</strong> of {BUYING_SIGNAL_TOTAL} buying signals
+            {signals.length === 0 ? 'No buying signals yet' : buyingSignalsText(signals)}
           </span>
         </div>
         {showFactChips && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             {FACT_CHIPS.map(f => (
-              <FactChip key={f.kind} label={f.label} value={labelFor(f.kind, contact[f.kind]) || null} />
+              <Fragment key={f.kind}>
+                <FactChip label={f.label} value={labelFor(f.kind, contact[f.kind]) || null} />
+                {f.kind === 'budget_range' && statedBudget && <StatedBudgetWords text={statedBudget} />}
+              </Fragment>
             ))}
           </div>
         )}
+        {/* A CRM without fact chips has no budget chip to sit beside */}
+        {!showFactChips && statedBudget && <StatedBudgetWords text={statedBudget} />}
 
         {designConcierge && <DesignConciergeFactLine designConcierge={designConcierge} />}
 

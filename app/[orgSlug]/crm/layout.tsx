@@ -1,4 +1,5 @@
 import { createClient } from '@/lib/supabase/server';
+import { crmHasLeadFactColumns } from '@/lib/callList';
 import CrmSubNav from './CrmSubNav';
 
 interface Props {
@@ -9,10 +10,18 @@ interface Props {
 export default async function CrmLayout({ children, params }: Props) {
   const { orgSlug } = await params;
   const supabase = await createClient();
-  const { data: org } = await supabase.from('organizations').select('slug, id, crm_mode, cross_sell_enabled, monetization_enabled').eq('slug', orgSlug).single();
+  const { data: org } = await supabase.from('organizations').select('slug, id, crm_mode, cross_sell_enabled, monetization_enabled, crm_supabase_url, crm_supabase_key').eq('slug', orgSlug).single();
 
   const crmMode = org?.crm_mode ?? 'b2b';
   const crossSellEnabled = org?.cross_sell_enabled ?? false;
+
+  // The Call list reads lead-fact columns that only some CRMs have, so its tab is
+  // shown only where they exist. The probe that decides cannot fail this layout:
+  // only the missing-column error hides the tab.
+  const callListEnabled =
+    crmMode === 'b2c' && !!org?.crm_supabase_url && !!org?.crm_supabase_key
+      ? await crmHasLeadFactColumns(org.crm_supabase_url, org.crm_supabase_key)
+      : false;
 
   // Monetization cockpit: org flag + owner/admin role (referral economics above the sales floor)
   let monetizationEnabled = false;
@@ -26,7 +35,7 @@ export default async function CrmLayout({ children, params }: Props) {
 
   const b2cTabs = [
     { label: 'Contacts', href: `/${orgSlug}/crm/contacts` },
-    { label: 'Call list', href: `/${orgSlug}/crm/call-list` },
+    ...(callListEnabled ? [{ label: 'Call list', href: `/${orgSlug}/crm/call-list` }] : []),
     { label: 'Pipeline', href: `/${orgSlug}/crm/pipeline` },
     { label: 'Deals', href: `/${orgSlug}/crm/deals` },
     { label: 'Tasks', href: `/${orgSlug}/crm/tasks` },

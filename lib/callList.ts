@@ -2,22 +2,28 @@
 //
 // The rule itself lives in ./leadSignals (pure). This file only reads: contacts
 // with at least one buying signal first, then — only for those — meetings, call
-// activities and notes, in id batches.
+// activities and notes, in id batches. It also holds the Design Concierge note
+// lookup that the Contacts list uses for the tier badge, and the probe that
+// tells whether a CRM has the lead-fact columns.
 import { createClient } from '@supabase/supabase-js';
 import {
   CALL_LIST_WINDOW_DAYS,
   CONCIERGE_SOURCE_PREFIX,
   CONCIERGE_SUMMARY_PREFIX,
+  FACT_KINDS,
   compareCallListOrder,
+  contactIdsWithFinishedConcierge,
   contactIdsIn,
   contactIdsWithMeeting,
   contactIdsWithNoAnswerNote,
-  finishedDesignConcierge,
   getBuyingSignals,
   getTier,
   hasCallListBudget,
   isConsumerLead,
   isOnCallList,
+  isRepCall,
+  smsSentByRep,
+  type CallListActivity,
   type BuyingSignal,
   type ConciergeNote,
   type SignalFacts,
@@ -57,8 +63,9 @@ export interface CallListEntry extends CallListContact {
 
 /**
  * Contacts with at least one of the four column signals. Each one could reach
- * Strong or Ready (with a finished Design Concierge when it has only one), so
- * each one gets the notes lookup; the tier itself is computed in leadSignals.
+ * Strong or Ready (a stage on file counts twice; any other single signal needs a
+ * second one, such as a finished Design Concierge), so each one gets the notes
+ * lookup; the tier itself is computed in leadSignals.
  */
 const CANDIDATE_FILTER =
   'project_stage.in.(concept_budget,ready_for_bid),land_status.in.(owned,under_contract),' +
@@ -118,11 +125,63 @@ export class CallListReadError extends Error {
   }
 }
 
+/** True for the error Postgres returns when a query names a column this CRM does not have */
+export function isMissingColumn(error: { code?: string } | null | undefined): boolean {
+  return error?.code === '42703';
+}
+
 function connect(crmUrl: string, crmKey: string) {
   return createClient(crmUrl, crmKey);
 }
 
 type CrmClient = ReturnType<typeof connect>;
+
+/**
+ * Whether an organisation's CRM has the lead-fact columns the Call list reads.
+ * Decided by a one-row probe of the first fact column: only the missing-column
+ * error (Postgres 42703) answers no. Any other outcome answers yes, so a probe
+ * that fails for another reason never takes the Call list tab away.
+ */
+export async function crmHasLeadFactColumns(crmUrl: string, crmKey: string): Promise<boolean> {
+  try {
+    const { error } = await connect(crmUrl, crmKey).from('contacts').select(FACT_KINDS[0]).limit(1);
+    return !isMissingColumn(error);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Design Concierge notes for these contacts: every `notes` row whose content
+ * starts with "Summary:" or with "Source: Design Concierge", grouped by contact
+ * id. Read in id batches, a few batches at a time.
+ * Throws when `notes` cannot be read.
+ */
+export async function loadConciergeNotes(crm: CrmClient, ids: ReadonlyArray<string>): Promise<Map<string, ConciergeNote[]>> {
+  const out = new Map<string, ConciergeNote[]>();
+  const unique = Array.from(new Set(ids.filter(Boolean)));
+  const tasks: Array<() => Promise<void>> = [];
+  for (let i = 0; i < unique.length; i += LOOKUP_BATCH) {
+    const batch = unique.slice(i, i + LOOKUP_BATCH);
+    tasks.push(async () => {
+      // `like` matches anywhere in the text, so the start of each note is checked in code.
+      const [summaryNotes, sourceNotes] = await Promise.all([
+        crm.from('notes').select('contact_id, content, created_at').in('contact_id', batch).like('content', `${CONCIERGE_SUMMARY_PREFIX}*`),
+        crm.from('notes').select('contact_id, content, created_at').in('contact_id', batch).like('content', `${CONCIERGE_SOURCE_PREFIX}*`),
+      ]);
+      const failed = [summaryNotes, sourceNotes].find(r => r.error);
+      if (failed?.error) throw new CallListReadError(failed.error.message, failed.error.code);
+      for (const row of [...rowsAs<ConciergeNote>(summaryNotes.data), ...rowsAs<ConciergeNote>(sourceNotes.data)]) {
+        if (!row.contact_id) continue;
+        const list = out.get(row.contact_id);
+        if (list) list.push(row);
+        else out.set(row.contact_id, [row]);
+      }
+    });
+  }
+  await runInParallel(tasks, LOOKUP_CONCURRENCY);
+  return out;
+}
 
 async function fetchCandidates(crm: CrmClient): Promise<CallListContact[]> {
   const out: CallListContact[] = [];
@@ -151,7 +210,7 @@ async function fetchCandidates(crm: CrmClient): Promise<CallListContact[]> {
 }
 
 /**
- * Contacts to call next: consumer leads (no builders or O&G contacts) whose home
+ * Contacts to call next: consumer leads (no builder, O&G or oil and gas contacts) whose home
  * value, when on record, is not below CALL_LIST_MIN_HOME_VALUE; that are Strong or
  * Ready, have no meeting on record, were not worked by a rep in the last 5 days
  * and are not dead. Ready first, then Strong; inside a tier the leads who
@@ -164,13 +223,15 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   const sinceIso = new Date(sinceMs).toISOString();
 
   // Every row has at least one buying signal (the query below only matches those).
-  // Builders and O&G contacts are not consumer leads; measure.py leaves them out too.
+  // Builders, O&G and oil and gas contacts are not consumer leads; measure.py
+  // leaves out the first two.
   const candidates = (await fetchCandidates(crm)).filter(
     c => c.lifecycle_stage !== 'dead' && isConsumerLead(c),
   );
 
   const meetingIds = new Set<string>();
   const calledIds = new Set<string>();
+  const textedIds = new Set<string>();
   const noAnswerIds = new Set<string>();
   const conciergeIds = new Set<string>();
   const conciergeSummary = new Map<string, ConciergeNote>();
@@ -181,48 +242,41 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   for (let i = 0; i < candidates.length; i += LOOKUP_BATCH) {
     const ids = candidates.slice(i, i + LOOKUP_BATCH).map(c => c.id);
     batches.push(async () => {
-      // Meetings, then one read of `activities` inside the window for both rep calls
-      // and the no-answer marker, which is written as an `activities` note the same
-      // way the contact page's "Add Note" writes. `notes` is read for markers written
-      // there by the first version of the call list, and for the Design Concierge
-      // summary and source notes. `like` matches anywhere in the text, so the start
-      // of a note is checked in code.
-      const [meetings, activities, markerNotes, summaryNotes, sourceNotes] = await Promise.all([
+      // Meetings, then one read of `activities` inside the window for rep calls,
+      // rep texts and the no-answer marker, which is written as an `activities`
+      // note the same way the contact page's "Add Note" writes. `notes` is read
+      // for markers written there by the first version of the call list, and
+      // (loadConciergeNotes) for the Design Concierge summary and source notes.
+      const [meetings, activities, markerNotes, conciergeNotes] = await Promise.all([
         crm.from('scheduled_meetings').select('contact_id, status').in('contact_id', ids),
         crm
           .from('activities')
-          .select('contact_id, activity_type, title')
+          .select('contact_id, activity_type, title, metadata')
           .in('contact_id', ids)
-          .in('activity_type', ['call', 'note'])
+          .in('activity_type', ['call', 'note', 'sms_sent'])
           .gte('created_at', sinceIso),
         crm.from('notes').select('contact_id, content').in('contact_id', ids).gte('created_at', sinceIso),
-        crm.from('notes').select('contact_id, content, created_at').in('contact_id', ids).like('content', `${CONCIERGE_SUMMARY_PREFIX}*`),
-        crm.from('notes').select('contact_id, content, created_at').in('contact_id', ids).like('content', `${CONCIERGE_SOURCE_PREFIX}*`),
+        loadConciergeNotes(crm, ids),
       ]);
-      const failed = [meetings, activities, markerNotes, summaryNotes, sourceNotes].find(r => r.error);
+      const failed = [meetings, activities, markerNotes].find(r => r.error);
       if (failed?.error) throw new CallListReadError(failed.error.message, failed.error.code);
 
       for (const id of contactIdsWithMeeting(rowsAs<{ contact_id: string | null; status?: string | null }>(meetings.data))) meetingIds.add(id);
-      const windowActivities = rowsAs<{ contact_id: string | null; activity_type?: string | null; title?: string | null }>(activities.data);
-      for (const id of contactIdsIn(windowActivities.filter(a => a.activity_type === 'call'))) calledIds.add(id);
+      const windowActivities = rowsAs<CallListActivity>(activities.data);
+      for (const id of contactIdsIn(windowActivities.filter(isRepCall))) calledIds.add(id);
+      for (const id of contactIdsIn(windowActivities.filter(a => a.activity_type === 'sms_sent' && smsSentByRep(a)))) textedIds.add(id);
       for (const id of contactIdsWithNoAnswerNote(windowActivities.filter(a => a.activity_type === 'note'))) noAnswerIds.add(id);
       for (const id of contactIdsWithNoAnswerNote(rowsAs<{ contact_id: string | null; content?: string | null }>(markerNotes.data))) noAnswerIds.add(id);
 
-      // Group both note lookups by contact, then apply the finished-Concierge rule
-      const conciergeNotes = new Map<string, ConciergeNote[]>();
-      for (const row of [...rowsAs<ConciergeNote>(summaryNotes.data), ...rowsAs<ConciergeNote>(sourceNotes.data)]) {
-        if (!row.contact_id) continue;
-        const list = conciergeNotes.get(row.contact_id);
-        if (list) list.push(row);
-        else conciergeNotes.set(row.contact_id, [row]);
-      }
-      for (const row of rowsAs<ConciergeNote>(summaryNotes.data)) {
-        if (!row.contact_id) continue;
-        const seen = conciergeSummary.get(row.contact_id);
-        if (!seen || String(row.created_at) > String(seen.created_at)) conciergeSummary.set(row.contact_id, row);
-      }
+      // The finished-Concierge rule, then the newest note that mentions "Summary:"
+      // per contact (the budget rule below reads it whether or not it is finished)
+      for (const id of contactIdsWithFinishedConcierge(conciergeNotes)) conciergeIds.add(id);
       for (const [id, rows] of conciergeNotes) {
-        if (finishedDesignConcierge(rows)) conciergeIds.add(id);
+        for (const row of rows) {
+          if (typeof row.content !== 'string' || !row.content.includes(CONCIERGE_SUMMARY_PREFIX)) continue;
+          const seen = conciergeSummary.get(id);
+          if (!seen || String(row.created_at) > String(seen.created_at)) conciergeSummary.set(id, row);
+        }
       }
     });
   }
@@ -244,6 +298,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
         {
           hasMeeting: meetingIds.has(c.id),
           calledInWindow: calledIds.has(c.id),
+          textedInWindow: textedIds.has(c.id),
           noAnswerInWindow: noAnswerIds.has(c.id),
         },
         sinceMs,

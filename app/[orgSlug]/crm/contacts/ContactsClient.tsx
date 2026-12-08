@@ -5,7 +5,8 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import { getClientTypeOptions } from '@/lib/crmTypes';
-import { leadSourceText } from '@/lib/leadSignals';
+import { contactIdsWithFinishedConcierge, leadSourceText, tierChangesWithConcierge } from '@/lib/leadSignals';
+import { loadConciergeNotes } from '@/lib/callList';
 import { ContactTierBadge } from './LeadFacts';
 import { LeadScoreBadge, LifecyclePill, OwnerBadge, WhaleBadge } from './ContactBadges';
 
@@ -29,6 +30,8 @@ interface Contact {
   financing_status?: string | null;
   budget_range?: string | null;
   timeline?: string | null;
+  /** Set by the server for the first page when the contact finished a Design Concierge */
+  design_concierge?: boolean | null;
   companies?: { name: string } | null;
 }
 
@@ -42,6 +45,10 @@ interface Props {
   users?: { id: string; name: string }[];
   /** False when this organisation's CRM has no lead-fact columns: no tier badge, and list queries skip them */
   tierColumns?: boolean;
+  /** Contacts on the first page that finished a Design Concierge (the tier badge counts it) */
+  designConciergeIds?: string[];
+  /** False when the server could not read the Design Concierge notes for the first page */
+  designConciergeLoaded?: boolean;
 }
 
 const PAGE_SIZE = 50;
@@ -52,7 +59,7 @@ const FACT_COLUMNS = 'project_stage, land_status, financing_status, budget_range
 const CONTACT_COLUMNS = `${LIST_COLUMNS}, ${FACT_COLUMNS}, companies(name)`;
 const CONTACT_COLUMNS_WITHOUT_FACTS = `${LIST_COLUMNS}, companies(name)`;
 
-export default function ContactsClient({ contacts: initialContacts, totalCount, orgSlug, crmUrl, crmKey, ownerMap = {}, users = [], tierColumns = true }: Props) {
+export default function ContactsClient({ contacts: initialContacts, totalCount, orgSlug, crmUrl, crmKey, ownerMap = {}, users = [], tierColumns = true, designConciergeIds = [], designConciergeLoaded = true }: Props) {
   const router = useRouter();
   const crm = createClient(crmUrl, crmKey);
   const contactColumns = tierColumns ? CONTACT_COLUMNS : CONTACT_COLUMNS_WITHOUT_FACTS;
@@ -75,6 +82,51 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
   const [serverResults, setServerResults] = useState<Contact[] | null>(null);
   const [searching, setSearching] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Design Concierge (fifth buying signal), so the tier badge here matches the
+  // Call list and the contact page: after every refetch the notes of each contact
+  // whose tier would change are read, the same way lib/callList reads them. What
+  // has been read is kept for the life of the page.
+  const [conciergeIds, setConciergeIds] = useState<Set<string>>(() => new Set(designConciergeIds));
+  // Contact id → finished a Design Concierge, for every contact whose notes were read
+  const [conciergeKnown] = useState(() => {
+    const known = new Map<string, boolean>();
+    if (designConciergeLoaded) {
+      for (const c of initialContacts) known.set(c.id, conciergeIds.has(c.id));
+    }
+    return known;
+  });
+
+  // Never rejects: on a failed read the contacts stay unread and the next refetch tries again
+  async function readConcierge(contacts: Contact[]): Promise<Set<string>> {
+    if (!tierColumns) return new Set();
+    const known = conciergeKnown;
+    const ids = contacts.filter(c => !known.has(c.id) && tierChangesWithConcierge(c)).map(c => c.id);
+    if (ids.length === 0) return new Set();
+    for (const id of ids) known.set(id, false);
+    try {
+      const found = contactIdsWithFinishedConcierge(await loadConciergeNotes(crm, ids));
+      for (const id of ids) known.set(id, found.has(id));
+      return found;
+    } catch (err) {
+      for (const id of ids) known.delete(id);
+      console.error('Design Concierge lookup failed:', err);
+      return new Set();
+    }
+  }
+
+  // Shows the finished Design Concierges once their notes have been read
+  function lookupConcierge(contacts: Contact[]) {
+    readConcierge(contacts).then(found => {
+      if (found.size > 0) setConciergeIds(prev => new Set([...prev, ...found]));
+    });
+  }
+
+  // The first page, when the server could not read these notes
+  useEffect(() => {
+    if (designConciergeLoaded) return;
+    lookupConcierge(initialContacts);
+  }, []);
 
   // Load more — fetches next batch from server when paginating past initial load
   const [allContacts, setAllContacts] = useState<Contact[]>(initialContacts);
@@ -117,6 +169,8 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
       setServerResults(normalized as Contact[]);
       setSearching(false);
       setPage(0);
+      // The tier badge counts a finished Design Concierge
+      lookupConcierge(normalized as Contact[]);
     }, 300);
   }, [search, lifecycleFilter, contactColumns]);
 
@@ -137,6 +191,8 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
     setAllContacts(next as Contact[]);
     if (next.length >= totalCount) setAllLoaded(true);
     setLoadingMore(false);
+    // The tier badge counts a finished Design Concierge
+    lookupConcierge(normalized as Contact[]);
   };
 
   const crm2 = createClient(crmUrl, crmKey);
@@ -265,13 +321,16 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
           </button>
         </div>
 
-        {/* Shortcut to the Call list section (its own CRM tab) */}
-        <div>
-          <Link href={`/${orgSlug}/crm/call-list`} className="call-list-link"
-            style={{ ...pillBtn(false), display: 'inline-flex', alignItems: 'center', textDecoration: 'none' }}>
-            ☎ Call list
-          </Link>
-        </div>
+        {/* Shortcut to the Call list section (its own CRM tab). Only for CRMs with the
+            lead-fact columns the Call list reads; the others have no Call list tab. */}
+        {tierColumns && (
+          <div>
+            <Link href={`/${orgSlug}/crm/call-list`} className="call-list-link"
+              style={{ ...pillBtn(false), display: 'inline-flex', alignItems: 'center', textDecoration: 'none' }}>
+              ☎ Call list
+            </Link>
+          </div>
+        )}
 
         {/* Active filter chips — shown when filters are set */}
         {activeFilterCount > 0 && (
@@ -492,7 +551,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
               {/* Badge row: spreads horizontally */}
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <LeadScoreBadge score={c.lead_score} />
-                {tierColumns && <ContactTierBadge contact={c} />}
+                {tierColumns && <ContactTierBadge contact={{ ...c, design_concierge: conciergeIds.has(c.id) }} />}
                 <WhaleBadge tier={c.whale_tier} score={c.whale_score} />
                 <OwnerBadge ownerId={c.owner_id} ownerMap={ownerMap} />
               </div>

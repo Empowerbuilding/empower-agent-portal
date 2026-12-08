@@ -36,6 +36,9 @@ export default function CallListClient({ entries: initialEntries, error: initial
   const crm = createClient(crmUrl, crmKey);
 
   const [entries, setEntries] = useState<CallListEntry[]>(initialEntries);
+  // Rows on screen: the first CALL_LIST_LIMIT, plus CALL_LIST_LIMIT more each time
+  // the rep presses "Show 25 more"
+  const [limit, setLimit] = useState(CALL_LIST_LIMIT);
   const [error, setError] = useState<string | null>(initialError);
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -51,6 +54,8 @@ export default function CallListClient({ entries: initialEntries, error: initial
       rows => {
         if (run !== runRef.current) return;
         setEntries(rows);
+        // The list is sorted again, so its first rows are the ones to call next
+        setLimit(CALL_LIST_LIMIT);
         setError(null);
         setRefreshing(false);
       },
@@ -123,9 +128,9 @@ export default function CallListClient({ entries: initialEntries, error: initial
         </div>
         <div style={{ fontSize: 12, color: 'var(--muted)', display: 'flex', flexDirection: 'column', gap: 2 }}>
           {entries.length > 0 && (
-            <span>Showing {Math.min(entries.length, CALL_LIST_LIMIT)} of {entries.length}</span>
+            <span>Showing {Math.min(entries.length, limit)} of {entries.length}</span>
           )}
-          <span>Strong and Ready leads with no meeting booked and no call, rep text or no-answer note in the last 5 days.</span>
+          <span>Strong and Ready leads with no meeting booked and no rep call, rep text or no-answer note in the last 5 days.</span>
         </div>
       </div>
 
@@ -144,7 +149,7 @@ export default function CallListClient({ entries: initialEntries, error: initial
         !error && <div style={noticeStyle}>Nobody to call right now.</div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {entries.slice(0, CALL_LIST_LIMIT).map(e => {
+          {entries.slice(0, limit).map(e => {
             const busy = busyId === e.id;
             const disabled = busyId != null;
             return (
@@ -213,6 +218,16 @@ export default function CallListClient({ entries: initialEntries, error: initial
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* The list can hold more leads than fit on one screen */}
+      {!error && limit < entries.length && (
+        <div style={{ display: 'flex', justifyContent: 'center' }}>
+          <button onClick={() => setLimit(l => l + CALL_LIST_LIMIT)} className="call-list-action"
+            style={{ ...actionStyle, padding: '8px 16px', fontSize: 13 }}>
+            Show {CALL_LIST_LIMIT} more
+          </button>
         </div>
       )}
 

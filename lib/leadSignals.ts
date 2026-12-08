@@ -136,9 +136,6 @@ export const TIER_LABELS: Record<Tier, string> = {
   early: 'Early',
 };
 
-/** How many buying signals a contact can have (stage, land, financing, purchase, Design Concierge). */
-export const BUYING_SIGNAL_TOTAL = 5;
-
 /** Higher rank sorts first. */
 export const TIER_RANK: Record<Tier, number> = {
   ready: 3,
@@ -158,6 +155,18 @@ const STAGE_SIGNALS = ['concept_budget', 'ready_for_bid'];
 const LAND_SIGNALS = ['owned', 'under_contract'];
 const FINANCING_SIGNALS = ['cash', 'approved', 'pre_approved'];
 const PURCHASE_SOURCE = 'shopify_order';
+
+/**
+ * The stage signal ("needs concept and budget" or "ready to bid") counts as this
+ * many buying signals. Leads whose only fact on file was "needs concept and
+ * budget" booked a meeting 62% of the time, yet counted once and were filed as Early.
+ */
+export const STAGE_SIGNAL_WEIGHT = 2;
+
+/** How many buying signals one signal counts as: the stage signal twice, every other signal once. */
+export function signalWeight(key: SignalKey): number {
+  return key === 'stage' ? STAGE_SIGNAL_WEIGHT : 1;
+}
 
 /** The buying signals this contact has, each with the chip text that shows it. */
 export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
@@ -180,9 +189,17 @@ export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
   return signals;
 }
 
-/** 3 or more signals = Ready, 2 = Strong, 0 or 1 = Early. */
+/**
+ * Points toward the tier: the contact's buying signals, each counted by
+ * `signalWeight` (the stage signal counts twice).
+ */
+export function buyingSignalPoints(c: SignalFacts): number {
+  return getBuyingSignals(c).reduce((points, signal) => points + signalWeight(signal.key), 0);
+}
+
+/** 3 or more points = Ready, 2 = Strong, 0 or 1 = Early. The stage signal counts as 2 points. */
 export function getTier(c: SignalFacts): Tier {
-  const count = getBuyingSignals(c).length;
+  const count = buyingSignalPoints(c);
   if (count >= SIGNAL_MIN_FOR.ready) return 'ready';
   if (count >= SIGNAL_MIN_FOR.strong) return 'strong';
   return 'early';
@@ -223,6 +240,15 @@ export function getTierInfo(c: SignalFacts): TierInfo {
   const tier = getTier(c);
   const label = tier === 'early' && !hasAnsweredQuestions(c) ? NOT_RATED_LABEL : TIER_LABELS[tier];
   return { tier, label, signals };
+}
+
+/**
+ * True when a finished Design Concierge would move this contact to another
+ * tier. Only these contacts need their Design Concierge notes read to show the
+ * right tier badge on a list.
+ */
+export function tierChangesWithConcierge(c: SignalFacts): boolean {
+  return getTier(c) !== getTier({ ...c, design_concierge: true });
 }
 
 /** Ready first, then Strong; leads who finished a Design Concierge first inside a tier, then newest first. */
@@ -294,6 +320,18 @@ export function finishedDesignConcierge(notes: ReadonlyArray<ConciergeNote>): De
   return newest ? { summary: noteText(newest) ?? '', created_at: newest.created_at ?? null } : null;
 }
 
+/** Design Concierge notes for several contacts, grouped by contact id (see `loadConciergeNotes` in lib/callList) */
+export type ConciergeNotes = ReadonlyMap<string, ReadonlyArray<ConciergeNote>>;
+
+/** Grouped Design Concierge notes → ids that finished a Design Concierge */
+export function contactIdsWithFinishedConcierge(notes: ConciergeNotes): Set<string> {
+  const ids = new Set<string>();
+  for (const [id, rows] of notes) {
+    if (finishedDesignConcierge(rows)) ids.add(id);
+  }
+  return ids;
+}
+
 // ── Call list ─────────────────────────────────────────────────────────────────
 
 /** A lead counts as worked for this many days after a rep call, rep text or no-answer note. */
@@ -320,10 +358,10 @@ export function noAnswerNoteRow(contactId: string, createdAt: string = new Date(
   };
 }
 
-/** Client types that are not consumer leads. The plan's weekly check (measure.py) leaves them out the same way. */
-const NON_CONSUMER_CLIENT_TYPES = ['builder', 'o&g'];
+/** Client types that are not consumer leads. The plan's weekly check (measure.py) leaves the first two out the same way. */
+const NON_CONSUMER_CLIENT_TYPES = ['builder', 'o&g', 'oil_and_gas'];
 
-/** False for builders and O&G contacts: the call list is for consumer leads. */
+/** False for builders, O&G and oil and gas contacts: the call list is for consumer leads. */
 export function isConsumerLead(c: { client_type?: string | null }): boolean {
   return !NON_CONSUMER_CLIENT_TYPES.includes((c.client_type ?? '').trim());
 }
@@ -407,6 +445,65 @@ export function repTextedSince(c: ContactReachFacts, sinceMs: number): boolean {
   return time != null && time >= sinceMs;
 }
 
+/** An `activities` row, as the call-list rule reads it */
+export interface CallListActivity {
+  contact_id: string | null;
+  activity_type?: string | null;
+  title?: string | null;
+  /** jsonb. On `sms_sent` rows it is null, an object, or the same object stored as a JSON string */
+  metadata?: unknown;
+}
+
+/** A jsonb value to a plain object: parses a stored JSON string; null for anything else */
+function objectOf(value: unknown): Record<string, unknown> | null {
+  let parsed = value;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  return parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
+}
+
+const AUTO_SENDER = 'auto';
+
+/**
+ * A rep sent this `sms_sent` activity. Only a text whose sender is on record
+ * counts: `metadata.sent_by` must be present and not `auto`, and the row must
+ * not be flagged `auto`. The first texts sent after a form or a calculator run
+ * carry no sender, so they do not count.
+ */
+export function smsSentByRep(activity: Pick<CallListActivity, 'metadata'>): boolean {
+  const metadata = objectOf(activity.metadata);
+  if (!metadata || metadata.auto === true || metadata.auto === 'true') return false;
+  const sender = typeof metadata.sent_by === 'string' ? metadata.sent_by.trim() : '';
+  return sender !== '' && sender.toLowerCase() !== AUTO_SENDER;
+}
+
+/**
+ * Titles of `call` activities that are a rep call: a rep made the call (a
+ * conversation, a dial that got no answer, a voicemail the rep left, a call at
+ * the time of a meeting the lead missed) or took it (an inbound call that was
+ * answered). Every other title is left out.
+ */
+const REP_CALL_TITLE =
+  /^(call with\b|call [-–—]|outbound call\b|inbound call\b|call to\b|called\b|call recording\b|call attempt\b|call initiated\b|left voicemail\b|spoke with\b|brief call\b|intro call\b|introductory phone call\b|detailed (?:project|design) discussion\b|scheduling attempt\b|appointment confirmation\b)/i;
+
+/**
+ * True for a `call` activity a rep made or took. Left out: the lead's own
+ * inbound calls that nobody answered ("Missed call from …"), voicemails the
+ * lead left ("Voicemail from …", "Inbound Voicemail — …"), calls the voice AI
+ * took ("Hallie call — …"), and titles that name no rep call at all.
+ */
+export function isRepCall(activity: Pick<CallListActivity, 'activity_type' | 'title'>): boolean {
+  if (activity.activity_type !== 'call') return false;
+  return typeof activity.title === 'string' && REP_CALL_TITLE.test(activity.title.trim());
+}
+
 export function isNoAnswerNote(content: string | null | undefined): boolean {
   return typeof content === 'string' && content.startsWith(NO_ANSWER_NOTE);
 }
@@ -447,8 +544,10 @@ export function contactIdsIn(rows: ReadonlyArray<{ contact_id: string | null }>)
 export interface CallListLookups {
   /** a `scheduled_meetings` row with a status other than `cancelled` */
   hasMeeting: boolean;
-  /** a `call` activity inside the window */
+  /** a `call` activity a rep made or took inside the window */
   calledInWindow: boolean;
+  /** an `sms_sent` activity inside the window that a rep sent */
+  textedInWindow: boolean;
   /** the no-answer marker inside the window: an `activities` note, or a `notes` row */
   noAnswerInWindow: boolean;
 }
@@ -461,10 +560,10 @@ export type CallListContactFacts = SignalFacts & ContactReachFacts & {
 };
 
 /**
- * The call-list rule: a consumer lead (not a builder or O&G contact) whose home
+ * The call-list rule: a consumer lead (not a builder, O&G or oil and gas contact) whose home
  * value, when on record, is not below CALL_LIST_MIN_HOME_VALUE; that is Strong or
  * Ready, has no meeting on record, was not worked in the last
- * CALL_LIST_WINDOW_DAYS (rep call, no-answer note, rep text), and is not dead.
+ * CALL_LIST_WINDOW_DAYS (rep call, rep text, no-answer note), and is not dead.
  */
 export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, sinceMs: number): boolean {
   if (getTier(c) === 'early') return false;
@@ -472,13 +571,13 @@ export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, 
   if (!passesHomeValueRule(c)) return false;
   if (c.lifecycle_stage === 'dead') return false;
   if (lookups.hasMeeting) return false;
-  if (lookups.calledInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
+  if (lookups.calledInWindow || lookups.textedInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
   return true;
 }
 
 // ── Sales Brain ───────────────────────────────────────────────────────────────
 
-/** Latest `salesbrain_runs` row, as the contact page fetches it. */
+/** Latest `salesbrain_runs` row that has a grade, as the contact page fetches it. */
 export interface SalesBrainRun {
   grade?: string | null;
   source?: string | null;
@@ -490,20 +589,26 @@ export interface SalesBrainRun {
 export interface SalesBrainSummary {
   reason: string | null;
   nextAction: string | null;
+  /** The caller's own budget wording as Sales Brain wrote it down ("$450k"); null when none was stated */
+  budgetStated: string | null;
 }
 
-/** Reads `grade_reason` and `next_best_action` out of a run's jsonb `output`. */
+/** Reads `grade_reason`, `next_best_action` and `budget_stated` out of a run's jsonb `output`. */
 export function readSalesBrainOutput(output: unknown): SalesBrainSummary {
   let value = output;
   if (typeof value === 'string') {
     try {
       value = JSON.parse(value);
     } catch {
-      return { reason: null, nextAction: null };
+      return { reason: null, nextAction: null, budgetStated: null };
     }
   }
-  if (value == null || typeof value !== 'object') return { reason: null, nextAction: null };
+  if (value == null || typeof value !== 'object') return { reason: null, nextAction: null, budgetStated: null };
   const record = value as Record<string, unknown>;
   const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
-  return { reason: text(record.grade_reason), nextAction: text(record.next_best_action) };
+  return {
+    reason: text(record.grade_reason),
+    nextAction: text(record.next_best_action),
+    budgetStated: text(record.budget_stated),
+  };
 }

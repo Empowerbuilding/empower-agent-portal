@@ -72,8 +72,10 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
     crm.from('deals').select('id, title').eq('contact_id', id).order('created_at', { ascending: false }),
     // Call transcripts (rep calls + Hallie voice AI)
     crm.from('call_transcripts').select('id, rep, lead_name, duration_str, recording_url, full_text, storage_url, total_words, created_at').eq('contact_id', id).order('created_at', { ascending: false }).limit(20),
-    // Latest Sales Brain run (letter grade, reason, suggested next step) for the facts card
-    crm.from('salesbrain_runs').select('grade, source, created_at, output').eq('contact_id', id).order('created_at', { ascending: false }).limit(1),
+    // Latest graded Sales Brain run (letter grade, reason, suggested next step,
+    // the caller's own budget wording) for the facts card. A run that failed and
+    // has no grade is skipped, so it cannot hide the last good one.
+    crm.from('salesbrain_runs').select('grade, source, created_at, output').eq('contact_id', id).not('grade', 'is', null).order('created_at', { ascending: false }).limit(1),
   ]);
 
   const [conciergeSummaryNotes, conciergeSourceNotes] = await conciergeNotes;
