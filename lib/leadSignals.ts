@@ -163,7 +163,8 @@ const isFilled = (value: string | null | undefined): value is string =>
 const STAGE_SIGNALS = ['concept_budget', 'ready_for_bid'];
 const LAND_SIGNALS = ['owned', 'under_contract'];
 const FINANCING_SIGNALS = ['cash', 'approved', 'pre_approved'];
-const PURCHASE_SOURCE = 'shopify_order';
+/** Lead sources that count as a store purchase or modification signal */
+const STORE_ACTION_SOURCES: ReadonlySet<string> = new Set(['shopify_order', 'shopify_store_modification']);
 
 /** The buying signals this contact has, each with the chip text that shows it. */
 export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
@@ -177,8 +178,8 @@ export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
   if (c.financing_status != null && FINANCING_SIGNALS.includes(c.financing_status)) {
     signals.push({ key: 'financing', label: labelFor('financing_status', c.financing_status) });
   }
-  if (c.lead_source === PURCHASE_SOURCE) {
-    signals.push({ key: 'purchase', label: labelFor('lead_source', PURCHASE_SOURCE) });
+  if (c.lead_source != null && STORE_ACTION_SOURCES.has(c.lead_source)) {
+    signals.push({ key: 'purchase', label: labelFor('lead_source', c.lead_source) });
   }
   if (c.design_concierge === true) {
     signals.push({ key: 'concierge', label: DESIGN_CONCIERGE_LABEL });
@@ -697,10 +698,10 @@ export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, 
   if (!isConsumerLead(c)) return false;
   if (!passesHomeValueRule(c)) return false;
   if (c.lifecycle_stage === 'dead') return false;
-  // Mitch (12/7, 10:43pm): a customer is not a lead to call. One exception: a study-set buyer marked
-  // "customer" who has not booked the design session that comes with the purchase. The meeting rule
+  // Mitch (12/7, 10:43pm): a customer is not a lead to call. One exception: a study-set buyer or modification buyer
+  // marked "customer" who has not booked the design session that comes with the purchase. The meeting rule
   // below already leaves out everyone who has had it.
-  if (c.lifecycle_stage === 'customer' && c.lead_source !== 'shopify_order') return false;
+  if (c.lifecycle_stage === 'customer' && !STORE_ACTION_SOURCES.has(c.lead_source ?? '')) return false;
   // The scraped outreach list is not a source of leads: its "emails" are automatic replies.
   if (c.lead_source === 'direct_outreach') return false;
   // Someone who replied STOP has asked not to be contacted.

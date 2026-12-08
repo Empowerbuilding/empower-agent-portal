@@ -95,7 +95,7 @@ export interface CallListEntry extends CallListContact {
  */
 const CANDIDATE_FILTER =
   'project_stage.in.(concept_budget,ready_for_bid),land_status.in.(owned,under_contract),' +
-  'financing_status.in.(cash,approved,pre_approved),lead_source.eq.shopify_order,' +
+  'financing_status.in.(cash,approved,pre_approved),lead_source.in.(shopify_order,shopify_store_modification),' +
   'timeline.in.(0_3mo,asap,1-3mo),attom_avm_value.gte.500000';
 
 const CANDIDATE_COLUMNS =
