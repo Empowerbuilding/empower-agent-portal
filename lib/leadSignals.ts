@@ -412,10 +412,10 @@ export function noAnswerNoteRow(contactId: string, createdAt: string = new Date(
   };
 }
 
-/** Client types that are not consumer leads. The plan's weekly check (measure.py) leaves the first two out the same way. */
-const NON_CONSUMER_CLIENT_TYPES = ['builder', 'o&g', 'oil_and_gas'];
+/** Client types that are not consumer leads: builders, O&G, oil and gas, pool builders and subcontractors (the last two are scraped trade lists). */
+const NON_CONSUMER_CLIENT_TYPES = ['builder', 'o&g', 'oil_and_gas', 'pool_builder', 'subcontractor'];
 
-/** False for builders, O&G and oil and gas contacts: the call list is for consumer leads. */
+/** False for builders, O&G, oil and gas, pool builder and subcontractor contacts: the call list is for consumer leads. */
 export function isConsumerLead(c: { client_type?: string | null }): boolean {
   return !NON_CONSUMER_CLIENT_TYPES.includes((c.client_type ?? '').trim());
 }
@@ -625,6 +625,10 @@ export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, 
   if (!isConsumerLead(c)) return false;
   if (!passesHomeValueRule(c)) return false;
   if (c.lifecycle_stage === 'dead') return false;
+  // Mitch (12/7, 10:43pm): a customer is not a lead to call. One exception: a study-set buyer marked
+  // "customer" who has not booked the design session that comes with the purchase. The meeting rule
+  // below already leaves out everyone who has had it.
+  if (c.lifecycle_stage === 'customer' && c.lead_source !== 'shopify_order') return false;
   if (lookups.hasMeeting) return false;
   if (lookups.calledInWindow || lookups.textedInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
   return true;
