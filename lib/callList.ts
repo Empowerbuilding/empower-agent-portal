@@ -15,6 +15,7 @@ import {
   finishedDesignConcierge,
   getBuyingSignals,
   getTier,
+  hasCallListBudget,
   isConsumerLead,
   isOnCallList,
   type BuyingSignal,
@@ -172,6 +173,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   const calledIds = new Set<string>();
   const noAnswerIds = new Set<string>();
   const conciergeIds = new Set<string>();
+  const conciergeSummary = new Map<string, ConciergeNote>();
 
   // The lookups run a few batches at a time (five requests per batch). One failed
   // batch stops the remaining ones and its error is thrown here.
@@ -214,6 +216,11 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
         if (list) list.push(row);
         else conciergeNotes.set(row.contact_id, [row]);
       }
+      for (const row of rowsAs<ConciergeNote>(summaryNotes.data)) {
+        if (!row.contact_id) continue;
+        const seen = conciergeSummary.get(row.contact_id);
+        if (!seen || String(row.created_at) > String(seen.created_at)) conciergeSummary.set(row.contact_id, row);
+      }
       for (const [id, rows] of conciergeNotes) {
         if (finishedDesignConcierge(rows)) conciergeIds.add(id);
       }
@@ -221,9 +228,17 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   }
   await runInParallel(batches, LOOKUP_CONCURRENCY);
 
+  // Mitch (12/7, 9:46pm): a lead who states a low budget is not worth a rep's
+  // call, whether it was typed into the Design Concierge or picked on a form.
+  const lowBudgetIds = new Set<string>();
+  for (const c of candidates) {
+    if (!hasCallListBudget(c.budget_range, conciergeSummary.get(c.id)?.content ?? null)) lowBudgetIds.add(c.id);
+  }
+
   return candidates
     .map(c => ({ ...c, design_concierge: conciergeIds.has(c.id) }))
     .filter(c =>
+      !lowBudgetIds.has(c.id) &&
       isOnCallList(
         c,
         {

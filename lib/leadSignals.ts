@@ -342,6 +342,48 @@ export function passesHomeValueRule(c: { attom_avm_value?: number | null }): boo
   return !Number.isFinite(amount) || amount >= CALL_LIST_MIN_HOME_VALUE;
 }
 
+/**
+ * Lowest budget a lead can state and still be worth a rep's call (Mitch, 12/7:
+ * a lead who typed a $200,000 budget into the Design Concierge was on the list).
+ * A budget counts as stated when it appears in the Design Concierge summary, or
+ * when the contact's budget band lies entirely below this amount.
+ */
+export const CALL_LIST_MIN_BUDGET = 300000;
+
+/**
+ * Budget bands on the contact that lie entirely below CALL_LIST_MIN_BUDGET.
+ * `150_300k` is not listed: the cost calculator may come with that band pre-selected,
+ * so it does not always show what the lead chose. Mitch has been asked about it.
+ */
+export const LOW_BUDGET_BANDS: ReadonlySet<string> = new Set(['under_150k']);
+
+/**
+ * Dollars stated in text, or null when none is stated. A "Budget:" line is read
+ * first, so a summary's own figure wins over figures in its prose.
+ */
+export function statedBudget(text: string): number | null {
+  const line = text.match(/Budget:\s*([^\/\n]+)/i);
+  const scope = line ? line[1] : text;
+  const withUnit = scope.match(/\$?\s*([0-9][0-9,.]*)\s*(k|m)\b/i);
+  const dollars = withUnit ? null : scope.match(/\$\s*([0-9][0-9,.]*)/);
+  const match = withUnit ?? dollars;
+  if (!match) return null;
+  const n = Number(match[1].replace(/,/g, ''));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = (withUnit?.[2] ?? '').toLowerCase();
+  return n * (unit === 'k' ? 1000 : unit === 'm' ? 1000000 : 1);
+}
+
+/** False when the lead's stated budget is below CALL_LIST_MIN_BUDGET. */
+export function hasCallListBudget(
+  budgetRange: string | null | undefined,
+  summaryText: string | null | undefined,
+): boolean {
+  if (budgetRange && LOW_BUDGET_BANDS.has(budgetRange)) return false;
+  const stated = summaryText ? statedBudget(summaryText) : null;
+  return stated == null || stated >= CALL_LIST_MIN_BUDGET;
+}
+
 export interface ContactReachFacts {
   last_contact_type?: string | null;
   last_contacted_at?: string | null;
