@@ -159,12 +159,6 @@ export async function crmHasLeadFactColumns(crmUrl: string, crmKey: string): Pro
   }
 }
 
-/**
- * Design Concierge notes for these contacts: every `notes` row whose content
- * starts with "Summary:" or with "Source: Design Concierge", grouped by contact
- * id. Read in id batches, a few batches at a time.
- * Throws when `notes` cannot be read.
- */
 /** A `form_submit` row from the cost calculator, as the calculator-message lookup reads it */
 interface CalculatorFormRow {
   contact_id?: string | null;
@@ -183,6 +177,12 @@ export function contactIdsWithCalculatorMessage(rows: ReadonlyArray<CalculatorFo
   return ids;
 }
 
+/**
+ * Design Concierge notes for these contacts: every `notes` row whose content
+ * starts with "Summary:" or with "Source: Design Concierge", grouped by contact
+ * id. Read in id batches, a few batches at a time.
+ * Throws when `notes` cannot be read.
+ */
 export async function loadConciergeNotes(crm: CrmClient, ids: ReadonlyArray<string>): Promise<Map<string, ConciergeNote[]>> {
   const out = new Map<string, ConciergeNote[]>();
   const unique = Array.from(new Set(ids.filter(Boolean)));
@@ -203,6 +203,34 @@ export async function loadConciergeNotes(crm: CrmClient, ids: ReadonlyArray<stri
         if (list) list.push(row);
         else out.set(row.contact_id, [row]);
       }
+    });
+  }
+  await runInParallel(tasks, LOOKUP_CONCURRENCY);
+  return out;
+}
+
+/**
+ * The contacts among these ids who left a message in the cost calculator (a
+ * booster for the tier). One read of `activities` per id batch, run the same way
+ * as `loadConciergeNotes`, so the Contacts list, the Call list and the contact
+ * page read the same rows.
+ * Throws when `activities` cannot be read.
+ */
+export async function loadCalculatorMessageIds(crm: CrmClient, ids: ReadonlyArray<string>): Promise<Set<string>> {
+  const out = new Set<string>();
+  const unique = Array.from(new Set(ids.filter(Boolean)));
+  const tasks: Array<() => Promise<void>> = [];
+  for (let i = 0; i < unique.length; i += LOOKUP_BATCH) {
+    const batch = unique.slice(i, i + LOOKUP_BATCH);
+    tasks.push(async () => {
+      const forms = await crm
+        .from('activities')
+        .select('contact_id, metadata')
+        .in('contact_id', batch)
+        .eq('activity_type', 'form_submit')
+        .in('metadata->>source', CALCULATOR_SOURCES);
+      if (forms.error) throw new CallListReadError(forms.error.message, forms.error.code);
+      for (const id of contactIdsWithCalculatorMessage(rowsAs<CalculatorFormRow>(forms.data))) out.add(id);
     });
   }
   await runInParallel(tasks, LOOKUP_CONCURRENCY);
@@ -263,7 +291,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   const calculatorMessageIds = new Set<string>();
   const conciergeSummary = new Map<string, ConciergeNote>();
 
-  // The lookups run a few batches at a time (five requests per batch). One failed
+  // The lookups run a few batches at a time (six requests per batch). One failed
   // batch stops the remaining ones and its error is thrown here.
   const batches: Array<() => Promise<void>> = [];
   for (let i = 0; i < candidates.length; i += LOOKUP_BATCH) {
@@ -274,7 +302,8 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
       // note the same way the contact page's "Add Note" writes. `notes` is read
       // for markers written there by the first version of the call list, and
       // (loadConciergeNotes) for the Design Concierge summary and source notes.
-      const [meetings, activities, markerNotes, conciergeNotes, calculatorForms] = await Promise.all([
+      // The calculator-message booster is read by loadCalculatorMessageIds.
+      const [meetings, activities, markerNotes, conciergeNotes, calculatorMessageBatch] = await Promise.all([
         crm.from('scheduled_meetings').select('contact_id, status').in('contact_id', ids),
         crm
           .from('activities')
@@ -284,14 +313,9 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
           .gte('created_at', sinceIso),
         crm.from('notes').select('contact_id, content').in('contact_id', ids).gte('created_at', sinceIso),
         loadConciergeNotes(crm, ids),
-        crm
-          .from('activities')
-          .select('contact_id, metadata')
-          .in('contact_id', ids)
-          .eq('activity_type', 'form_submit')
-          .in('metadata->>source', CALCULATOR_SOURCES),
+        loadCalculatorMessageIds(crm, ids),
       ]);
-      const failed = [meetings, activities, markerNotes, calculatorForms].find(r => r.error);
+      const failed = [meetings, activities, markerNotes].find(r => r.error);
       if (failed?.error) throw new CallListReadError(failed.error.message, failed.error.code);
 
       for (const id of contactIdsWithMeeting(rowsAs<{ contact_id: string | null; status?: string | null }>(meetings.data))) meetingIds.add(id);
@@ -304,7 +328,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
       // The finished-Concierge rule, then the newest note that mentions "Summary:"
       // per contact (the budget rule below reads it whether or not it is finished)
       for (const id of contactIdsWithFinishedConcierge(conciergeNotes)) conciergeIds.add(id);
-      for (const id of contactIdsWithCalculatorMessage(rowsAs<CalculatorFormRow>(calculatorForms.data ?? []))) calculatorMessageIds.add(id);
+      for (const id of calculatorMessageBatch) calculatorMessageIds.add(id);
       for (const [id, rows] of conciergeNotes) {
         for (const row of rows) {
           if (typeof row.content !== 'string' || !row.content.includes(CONCIERGE_SUMMARY_PREFIX)) continue;

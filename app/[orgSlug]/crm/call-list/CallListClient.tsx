@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
-import { leadSourceText, noAnswerNoteRow } from '@/lib/leadSignals';
+import { TIER_LABELS, leadSourceText, noAnswerNoteRow } from '@/lib/leadSignals';
 import { loadCallList, type CallListEntry } from '@/lib/callList';
 import { LeadScoreBadge, LifecyclePill, OwnerBadge, WhaleBadge } from '../contacts/ContactBadges';
 import { ContactTierBadge, FactChip } from '../contacts/LeadFacts';
@@ -105,6 +105,11 @@ export default function CallListClient({ entries: initialEntries, error: initial
   const stopRowClick = (e: React.MouseEvent) => e.stopPropagation();
   const openContact = (id: string) => router.push(`/${orgSlug}/crm/contacts/${id}`);
 
+  // How many leads on the list are in each tier, in the order they are shown
+  const tierCounts = (['ready', 'strong', 'promising'] as const)
+    .map(tier => [TIER_LABELS[tier], entries.filter(e => e.tier === tier).length] as const)
+    .filter(([, count]) => count > 0);
+
   const actionStyle: React.CSSProperties = {
     padding: '6px 10px', display: 'inline-flex', alignItems: 'center', gap: 4,
     background: 'var(--sidebar-bg)', border: '1px solid var(--border)', borderRadius: 6,
@@ -128,9 +133,16 @@ export default function CallListClient({ entries: initialEntries, error: initial
         </div>
         <div style={{ fontSize: 12, color: 'var(--muted)', display: 'flex', flexDirection: 'column', gap: 2 }}>
           {entries.length > 0 && (
-            <span>Showing {Math.min(entries.length, limit)} of {entries.length}</span>
+            <>
+              <span>Showing {Math.min(entries.length, limit)} of {entries.length}</span>
+              <span>{tierCounts.map(([label, count]) => `${count} ${label}`).join(' · ')}</span>
+            </>
           )}
-          <span>Strong and Ready leads with no meeting booked and no rep call, rep text or no-answer note in the last 5 days.</span>
+          <span>
+            Leads with no meeting booked and no rep call, rep text or no-answer note in the last 5 days.
+            Ready and Strong come first, then Promising: one buying signal, lifted by a near-term timeline,
+            a home value of $500k or more, or a message left in the cost calculator.
+          </span>
         </div>
       </div>
 

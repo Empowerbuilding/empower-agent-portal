@@ -5,8 +5,8 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import { getClientTypeOptions } from '@/lib/crmTypes';
-import { contactIdsWithFinishedConcierge, leadSourceText, tierChangesWithConcierge } from '@/lib/leadSignals';
-import { loadConciergeNotes } from '@/lib/callList';
+import { contactIdsWithFinishedConcierge, leadSourceText, tierChangesWithCalculatorMessage, tierChangesWithConcierge } from '@/lib/leadSignals';
+import { loadCalculatorMessageIds, loadConciergeNotes } from '@/lib/callList';
 import { ContactTierBadge } from './LeadFacts';
 import { LeadScoreBadge, LifecyclePill, OwnerBadge, WhaleBadge } from './ContactBadges';
 
@@ -32,6 +32,10 @@ interface Contact {
   timeline?: string | null;
   /** Set by the server for the first page when the contact finished a Design Concierge */
   design_concierge?: boolean | null;
+  /** Estimated value of the lead's current home, when a property record is on file */
+  attom_avm_value?: number | null;
+  /** Set by the server for the first page when the contact left a message in the cost calculator */
+  calculator_message?: boolean | null;
   companies?: { name: string } | null;
 }
 
@@ -49,6 +53,10 @@ interface Props {
   designConciergeIds?: string[];
   /** False when the server could not read the Design Concierge notes for the first page */
   designConciergeLoaded?: boolean;
+  /** Contacts on the first page that left a message in the cost calculator (it can lift the tier) */
+  calculatorMessageIds?: string[];
+  /** False when the server could not read the calculator messages for the first page */
+  calculatorMessageLoaded?: boolean;
 }
 
 const PAGE_SIZE = 50;
@@ -59,7 +67,7 @@ const FACT_COLUMNS = 'project_stage, land_status, financing_status, budget_range
 const CONTACT_COLUMNS = `${LIST_COLUMNS}, ${FACT_COLUMNS}, companies(name)`;
 const CONTACT_COLUMNS_WITHOUT_FACTS = `${LIST_COLUMNS}, companies(name)`;
 
-export default function ContactsClient({ contacts: initialContacts, totalCount, orgSlug, crmUrl, crmKey, ownerMap = {}, users = [], tierColumns = true, designConciergeIds = [], designConciergeLoaded = true }: Props) {
+export default function ContactsClient({ contacts: initialContacts, totalCount, orgSlug, crmUrl, crmKey, ownerMap = {}, users = [], tierColumns = true, designConciergeIds = [], designConciergeLoaded = true, calculatorMessageIds = [], calculatorMessageLoaded = true }: Props) {
   const router = useRouter();
   const crm = createClient(crmUrl, crmKey);
   const contactColumns = tierColumns ? CONTACT_COLUMNS : CONTACT_COLUMNS_WITHOUT_FACTS;
@@ -83,49 +91,65 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
   const [searching, setSearching] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Design Concierge (fifth buying signal), so the tier badge here matches the
-  // Call list and the contact page: after every refetch the notes of each contact
-  // whose tier would change are read, the same way lib/callList reads them. What
-  // has been read is kept for the life of the page.
+  // Two facts need a lookup by contact id before the tier badge here can match
+  // the Call list and the contact page: a finished Design Concierge (a buying
+  // signal) and a message left in the cost calculator (a booster). After every
+  // refetch the contacts whose tier each one could change are read, the same way
+  // lib/callList reads them. What has been read is kept for the life of the page.
   const [conciergeIds, setConciergeIds] = useState<Set<string>>(() => new Set(designConciergeIds));
-  // Contact id → finished a Design Concierge, for every contact whose notes were read
-  const [conciergeKnown] = useState(() => {
-    const known = new Map<string, boolean>();
+  const [calculatorIds, setCalculatorIds] = useState<Set<string>>(() => new Set(calculatorMessageIds));
+  // Contact id → what was read, for every contact whose rows were read
+  const [read] = useState(() => {
+    const concierge = new Map<string, boolean>();
+    const calculator = new Map<string, boolean>();
     if (designConciergeLoaded) {
-      for (const c of initialContacts) known.set(c.id, conciergeIds.has(c.id));
+      for (const c of initialContacts) concierge.set(c.id, designConciergeIds.includes(c.id));
     }
-    return known;
+    if (calculatorMessageLoaded) {
+      for (const c of initialContacts) calculator.set(c.id, calculatorMessageIds.includes(c.id));
+    }
+    return { concierge, calculator };
   });
 
   // Never rejects: on a failed read the contacts stay unread and the next refetch tries again
-  async function readConcierge(contacts: Contact[]): Promise<Set<string>> {
+  async function readFact(kind: 'concierge' | 'calculator', contacts: Contact[]): Promise<Set<string>> {
     if (!tierColumns) return new Set();
-    const known = conciergeKnown;
-    const ids = contacts.filter(c => !known.has(c.id) && tierChangesWithConcierge(c)).map(c => c.id);
+    const known = read[kind];
+    const ids = contacts
+      .filter(c => !known.has(c.id) && (kind === 'concierge' ? tierChangesWithConcierge(c) : tierChangesWithCalculatorMessage(c)))
+      .map(c => c.id);
     if (ids.length === 0) return new Set();
     for (const id of ids) known.set(id, false);
     try {
-      const found = contactIdsWithFinishedConcierge(await loadConciergeNotes(crm, ids));
+      const found = kind === 'concierge'
+        ? contactIdsWithFinishedConcierge(await loadConciergeNotes(crm, ids))
+        : await loadCalculatorMessageIds(crm, ids);
       for (const id of ids) known.set(id, found.has(id));
       return found;
     } catch (err) {
       for (const id of ids) known.delete(id);
-      console.error('Design Concierge lookup failed:', err);
+      console.error(kind === 'concierge' ? 'Design Concierge lookup failed:' : 'Calculator-message lookup failed:', err);
       return new Set();
     }
   }
 
-  // Shows the finished Design Concierges once their notes have been read
-  function lookupConcierge(contacts: Contact[]) {
-    readConcierge(contacts).then(found => {
+  // Shows what was read once it has been read
+  function lookupFacts(contacts: Contact[]) {
+    readFact('calculator', contacts).then(found => {
+      if (found.size > 0) setCalculatorIds(prev => new Set([...prev, ...found]));
+    });
+    // The Design Concierge check is made without the calculator message. That can
+    // only read one contact too many, never one too few: the message can lift a
+    // tier, and a lift never makes the Design Concierge matter less.
+    readFact('concierge', contacts).then(found => {
       if (found.size > 0) setConciergeIds(prev => new Set([...prev, ...found]));
     });
   }
 
-  // The first page, when the server could not read these notes
+  // The first page, when the server could not read these rows
   useEffect(() => {
-    if (designConciergeLoaded) return;
-    lookupConcierge(initialContacts);
+    if (designConciergeLoaded && calculatorMessageLoaded) return;
+    lookupFacts(initialContacts);
   }, []);
 
   // Load more — fetches next batch from server when paginating past initial load
@@ -169,8 +193,8 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
       setServerResults(normalized as Contact[]);
       setSearching(false);
       setPage(0);
-      // The tier badge counts a finished Design Concierge
-      lookupConcierge(normalized as Contact[]);
+      // The tier badge counts a finished Design Concierge and a calculator message
+      lookupFacts(normalized as Contact[]);
     }, 300);
   }, [search, lifecycleFilter, contactColumns]);
 
@@ -191,8 +215,8 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
     setAllContacts(next as Contact[]);
     if (next.length >= totalCount) setAllLoaded(true);
     setLoadingMore(false);
-    // The tier badge counts a finished Design Concierge
-    lookupConcierge(normalized as Contact[]);
+    // The tier badge counts a finished Design Concierge and a calculator message
+    lookupFacts(normalized as Contact[]);
   };
 
   const crm2 = createClient(crmUrl, crmKey);
@@ -551,7 +575,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
               {/* Badge row: spreads horizontally */}
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <LeadScoreBadge score={c.lead_score} />
-                {tierColumns && <ContactTierBadge contact={{ ...c, design_concierge: conciergeIds.has(c.id) }} />}
+                {tierColumns && <ContactTierBadge contact={{ ...c, design_concierge: conciergeIds.has(c.id), calculator_message: calculatorIds.has(c.id) }} />}
                 <WhaleBadge tier={c.whale_tier} score={c.whale_score} />
                 <OwnerBadge ownerId={c.owner_id} ownerMap={ownerMap} />
               </div>

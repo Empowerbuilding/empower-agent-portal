@@ -213,6 +213,12 @@ export interface Booster {
 /** A home value at or above this amount is a booster. */
 export const BOOSTER_HOME_VALUE = 500000;
 
+/** True when the lead's home value is on record and at or above BOOSTER_HOME_VALUE. */
+export function hasHighHomeValue(c: Pick<SignalFacts, 'attom_avm_value'>): boolean {
+  const homeValue = Number(c.attom_avm_value);
+  return c.attom_avm_value != null && Number.isFinite(homeValue) && homeValue >= BOOSTER_HOME_VALUE;
+}
+
 /** "How soon" answers that mean the lead wants to build within about three months. */
 const NEAR_TERM_TIMELINES = ['0_3mo', 'asap', '1-3mo'];
 
@@ -231,12 +237,10 @@ export function getBoosters(c: SignalFacts): Booster[] {
   if (c.timeline != null && NEAR_TERM_TIMELINES.includes(c.timeline)) {
     boosters.push({ key: 'timing', label: 'Builds in 0-3 months' });
   }
-  const homeValue = Number(c.attom_avm_value);
-  const highHomeValue = c.attom_avm_value != null && Number.isFinite(homeValue) && homeValue >= BOOSTER_HOME_VALUE;
-  if (highHomeValue) {
+  if (hasHighHomeValue(c)) {
     boosters.push({ key: 'home_value', label: 'Home value $500k+' });
   }
-  if (c.calculator_message === true && highHomeValue) {
+  if (c.calculator_message === true && hasHighHomeValue(c)) {
     boosters.push({ key: 'calculator_message', label: 'Calculator message' });
   }
   return boosters;
@@ -289,6 +293,16 @@ export function getTierInfo(c: SignalFacts): TierInfo {
  */
 export function tierChangesWithConcierge(c: SignalFacts): boolean {
   return getTier(c) !== getTier({ ...c, design_concierge: true });
+}
+
+/**
+ * True when a calculator message would move this contact to another tier, so
+ * its activities need the calculator-message lookup before its badge can be
+ * right. The booster needs a home value of BOOSTER_HOME_VALUE or more, so no
+ * other contact needs the lookup.
+ */
+export function tierChangesWithCalculatorMessage(c: SignalFacts): boolean {
+  return hasHighHomeValue(c) && getTier({ ...c, calculator_message: false }) !== getTier({ ...c, calculator_message: true });
 }
 
 /** Ready first, then Strong; leads who finished a Design Concierge first inside a tier, then newest first. */
@@ -601,7 +615,8 @@ export type CallListContactFacts = SignalFacts & ContactReachFacts & {
 
 /**
  * The call-list rule: a consumer lead (not a builder, O&G or oil and gas contact) whose home
- * value, when on record, is not below CALL_LIST_MIN_HOME_VALUE; that is Strong or
+ * value, when on record, is not below CALL_LIST_MIN_HOME_VALUE; that is Promising,
+ * Strong or
  * Ready, has no meeting on record, was not worked in the last
  * CALL_LIST_WINDOW_DAYS (rep call, rep text, no-answer note), and is not dead.
  */

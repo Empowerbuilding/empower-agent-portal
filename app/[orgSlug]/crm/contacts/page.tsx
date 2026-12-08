@@ -4,8 +4,8 @@ import { createClient } from '@/lib/supabase/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import ContactsClient from './ContactsClient';
 import { crmProxyUrl, CRM_PROXY_KEY } from '@/lib/crm-proxy';
-import { isMissingColumn, loadConciergeNotes } from '@/lib/callList';
-import { contactIdsWithFinishedConcierge, tierChangesWithConcierge } from '@/lib/leadSignals';
+import { isMissingColumn, loadCalculatorMessageIds, loadConciergeNotes } from '@/lib/callList';
+import { contactIdsWithFinishedConcierge, tierChangesWithCalculatorMessage, tierChangesWithConcierge } from '@/lib/leadSignals';
 
 // Columns every list query reads.
 const LIST_COLUMNS = 'id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at';
@@ -75,11 +75,26 @@ export default async function ContactsPage({ params }: { params: Promise<{ orgSl
     }
   }
 
+  // The calculator-message booster, read the same way for the contacts whose tier it could change.
+  // A failed read leaves the badges without it for this page load; the browser then reads it itself.
+  const calculatorMessageIds: Set<string> = new Set();
+  let calculatorMessageLoaded = false;
+  if (tierColumns) {
+    try {
+      const ids = (contacts ?? []).filter(c => tierChangesWithCalculatorMessage(c)).map(c => c.id);
+      for (const id of await loadCalculatorMessageIds(crm, ids)) calculatorMessageIds.add(id);
+      calculatorMessageLoaded = true;
+    } catch (err) {
+      console.error('ContactsPage calculator-message lookup failed:', err);
+    }
+  }
+
   // Normalize Supabase relational join: companies comes as array, we want single object
   const normalized = (contacts ?? []).map(c => ({
     ...c,
     companies: Array.isArray(c.companies) ? (c.companies[0] ?? null) : c.companies,
     design_concierge: conciergeIds.has(c.id),
+    calculator_message: calculatorMessageIds.has(c.id),
   }));
 
   return (
@@ -94,6 +109,8 @@ export default async function ContactsPage({ params }: { params: Promise<{ orgSl
       tierColumns={tierColumns}
       designConciergeIds={Array.from(conciergeIds)}
       designConciergeLoaded={conciergeLoaded}
+      calculatorMessageIds={Array.from(calculatorMessageIds)}
+      calculatorMessageLoaded={calculatorMessageLoaded}
     />
   );
 }

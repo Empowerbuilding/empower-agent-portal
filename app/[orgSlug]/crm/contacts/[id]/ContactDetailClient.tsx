@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import { getClientTypeOptions } from '@/lib/crmTypes';
-import { CALCULATOR_MESSAGE_MIN_LENGTH, CALCULATOR_SOURCES, hasFactColumns, labelFor, leadSourceText, type DesignConciergeFact, type SalesBrainRun } from '@/lib/leadSignals';
+import { hasFactColumns, labelFor, leadSourceText, type DesignConciergeFact, type SalesBrainRun } from '@/lib/leadSignals';
 import { BuyingSignalsCard } from '../LeadFacts';
 import TaskFormModal from '../../tasks/TaskFormModal';
 
@@ -87,17 +87,8 @@ interface Props {
   salesBrainRun?: SalesBrainRun | null;
   /** The contact's finished Design Concierge (fifth buying signal), or null */
   designConcierge?: DesignConciergeFact | null;
-}
-
-/** True for an activity in which the lead left a message in the cost calculator (a booster for the tier) */
-function isCalculatorMessage(a: any): boolean {
-  const message = a?.metadata?.form_data?.message;
-  return (
-    a?.activity_type === 'form_submit' &&
-    CALCULATOR_SOURCES.includes(a?.metadata?.source) &&
-    typeof message === 'string' &&
-    message.trim().length >= CALCULATOR_MESSAGE_MIN_LENGTH
-  );
+  /** The contact left a message in the cost calculator (a booster for the tier) */
+  calculatorMessage?: boolean;
 }
 
 export default function ContactDetailClient({
@@ -105,6 +96,7 @@ export default function ContactDetailClient({
   deals = [], allDeals = [], meetings, users, ownerMap, orgSlug, crmUrl, crmKey, crmNotes = [], transcripts = [],
   salesBrainRun = null,
   designConcierge = null,
+  calculatorMessage = false,
 }: Props) {
   const router = useRouter();
   const crm = createClient(crmUrl, crmKey);
@@ -634,7 +626,7 @@ export default function ContactDetailClient({
           CRMs without the lead-fact columns show the card only for a finished Design Concierge ── */}
       {(hasFactColumns(contactData) || designConcierge) && (
         <BuyingSignalsCard
-          contact={{ ...contactData, calculator_message: activities.some(isCalculatorMessage) }}
+          contact={{ ...contactData, calculator_message: calculatorMessage }}
           salesBrainRun={salesBrainRun}
           designConcierge={designConcierge}
           showFactChips={hasFactColumns(contactData)}

@@ -148,9 +148,6 @@ export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = nu
           <TierBadge tier={tier} label={label} />
           <span style={{ fontSize: 13, color: 'var(--text)' }}>
             <strong>{signals.length}</strong> of {BUYING_SIGNAL_TOTAL} buying signals
-            {boosters.length > 0 && (
-              <span style={{ color: 'var(--muted)' }}> · {boosters.map(b => b.label).join(', ')}</span>
-            )}
           </span>
         </div>
         {showFactChips && (
@@ -161,10 +158,17 @@ export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = nu
                 {f.kind === 'budget_range' && statedBudget && <StatedBudgetWords text={statedBudget} />}
               </Fragment>
             ))}
+            {/* The boosters beside the facts: one of them lifts a lead with a single buying signal to Promising */}
+            {boosters.map(b => <FactChip key={b.key} value={b.label} />)}
           </div>
         )}
-        {/* A CRM without fact chips has no budget chip to sit beside */}
-        {!showFactChips && statedBudget && <StatedBudgetWords text={statedBudget} />}
+        {/* A CRM without fact chips has no chip row to sit beside */}
+        {!showFactChips && (statedBudget || boosters.length > 0) && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {statedBudget && <StatedBudgetWords text={statedBudget} />}
+            {boosters.map(b => <FactChip key={b.key} value={b.label} />)}
+          </div>
+        )}
 
         {designConcierge && <DesignConciergeFactLine designConcierge={designConcierge} />}
 

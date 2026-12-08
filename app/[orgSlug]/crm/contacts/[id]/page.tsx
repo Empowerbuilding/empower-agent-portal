@@ -6,6 +6,7 @@ import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import ContactDetailClient from './ContactDetailClient';
 import { crmProxyUrl, CRM_PROXY_KEY } from '@/lib/crm-proxy';
 import { CONCIERGE_SOURCE_PREFIX, CONCIERGE_SUMMARY_PREFIX, finishedDesignConcierge } from '@/lib/leadSignals';
+import { loadCalculatorMessageIds } from '@/lib/callList';
 
 export default async function ContactDetailPage({ params }: { params: Promise<{ orgSlug: string; id: string }> }) {
   const { orgSlug, id } = await params;
@@ -79,6 +80,13 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
   ]);
 
   const [conciergeSummaryNotes, conciergeSourceNotes] = await conciergeNotes;
+
+  // The calculator-message booster (see `getBoosters`), read by the same lookup
+  // the Call list and the Contacts list use, so all three rate the lead alike.
+  const calculatorMessageIds = await loadCalculatorMessageIds(crm, [id]).catch((err: unknown) => {
+    console.error('ContactDetailPage calculator-message lookup failed:', err);
+    return new Set<string>();
+  });
   const designConcierge = finishedDesignConcierge([...conciergeSummaryNotes, ...conciergeSourceNotes]);
 
   const allDeals = dealsRaw.data ?? [];
@@ -104,6 +112,7 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
       transcripts={(transcriptsRes as any).data ?? []}
       salesBrainRun={salesBrainRes.data?.[0] ?? null}
       designConcierge={designConcierge}
+      calculatorMessage={calculatorMessageIds.has(id)}
       users={usersRes.data ?? []}
       ownerMap={ownerMap}
       orgSlug={orgSlug}
