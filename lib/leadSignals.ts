@@ -540,6 +540,48 @@ export function smsSentByRep(activity: Pick<CallListActivity, 'metadata'>): bool
   return sender !== '' && sender.toLowerCase() !== AUTO_SENDER;
 }
 
+/** Outgoing emails are compared over this many days to tell a rep's own email from a mass campaign. */
+export const EMAIL_CAMPAIGN_DAYS = 14;
+
+/** A subject that went to this many different leads in that time is a mass campaign. */
+export const EMAIL_CAMPAIGN_MIN_LEADS = 5;
+
+/**
+ * Subjects of the outgoing emails in `rows` that went to EMAIL_CAMPAIGN_MIN_LEADS or
+ * more different leads. Campaigns go out under a rep's name ("Closing your project
+ * file" reached 155 leads in 14 days), so the rep's name alone cannot tell them apart.
+ */
+export function campaignEmailSubjects(
+  rows: ReadonlyArray<{ contact_id?: string | null; title?: string | null }>,
+): Set<string> {
+  const leadsBySubject = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const subject = (row.title ?? '').trim();
+    if (!subject || !row.contact_id) continue;
+    let leads = leadsBySubject.get(subject);
+    if (!leads) leadsBySubject.set(subject, (leads = new Set<string>()));
+    leads.add(row.contact_id);
+  }
+  return new Set(
+    [...leadsBySubject].filter(([, leads]) => leads.size >= EMAIL_CAMPAIGN_MIN_LEADS).map(([subject]) => subject),
+  );
+}
+
+/**
+ * True for an `email_sent` activity a rep sent to this lead personally: it carries a
+ * rep's name, is not flagged automatic, and its subject is not one of the mass
+ * campaigns in `campaignSubjects` (see `campaignEmailSubjects`). Mitch (12/7, 11:40pm):
+ * a lead Shannon had emailed was still on the Call list.
+ */
+export function emailSentByRep(
+  activity: Pick<CallListActivity, 'activity_type' | 'title' | 'metadata'>,
+  campaignSubjects: ReadonlySet<string>,
+): boolean {
+  if (activity.activity_type !== 'email_sent') return false;
+  if (!smsSentByRep(activity)) return false;
+  return !campaignSubjects.has((activity.title ?? '').trim());
+}
+
 /**
  * Titles of `call` activities that are a rep call: a rep made the call (a
  * conversation, a dial that got no answer, a voicemail the rep left, a call at
@@ -625,6 +667,8 @@ export interface CallListLookups {
   calledInWindow: boolean;
   /** an `sms_sent` activity inside the window that a rep sent */
   textedInWindow: boolean;
+  /** an `email_sent` activity inside the window that a rep sent to this lead personally (not a mass campaign) */
+  emailedInWindow: boolean;
   /** the no-answer marker inside the window: an `activities` note, or a `notes` row */
   noAnswerInWindow: boolean;
 }
@@ -662,7 +706,7 @@ export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, 
   // Someone who replied STOP has asked not to be contacted.
   if (c.sms_opt_out === true) return false;
   if (lookups.hasMeeting) return false;
-  if (lookups.calledInWindow || lookups.textedInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
+  if (lookups.calledInWindow || lookups.textedInWindow || lookups.emailedInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
   return true;
 }
 

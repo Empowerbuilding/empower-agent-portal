@@ -32,6 +32,9 @@ import {
   hasCallListBudget,
   isNewAndStrong,
   isOnCallList,
+  campaignEmailSubjects,
+  emailSentByRep,
+  EMAIL_CAMPAIGN_DAYS,
   isRepCall,
   reachOutByContact,
   smsSentByRep,
@@ -117,6 +120,7 @@ const NOTHING_ON_RECORD: CallListLookups = {
   hasMeeting: false,
   calledInWindow: false,
   textedInWindow: false,
+  emailedInWindow: false,
   noAnswerInWindow: false,
 };
 
@@ -447,9 +451,33 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
     (reachedOut.has(c.id) || summaryNoteIds.has(c.id) || isNewAndStrong(c, now)),
   );
 
+  // Mass campaigns go out under a rep's name too ("Closing your project file" reached 155
+  // leads in 14 days), so an email counts as the rep's own only when few leads got the
+  // same subject (see `campaignEmailSubjects`).
+  let campaignSubjects = new Set<string>();
+  {
+    const campaignSinceIso = new Date(now - EMAIL_CAMPAIGN_DAYS * DAY_MS).toISOString();
+    const campaignRows: Array<{ contact_id: string | null; title?: string | null }> = [];
+    for (let from = 0; ; from += PAGE_ROWS) {
+      const { data, error } = await crm
+        .from('activities')
+        .select('contact_id, title')
+        .eq('activity_type', 'email_sent')
+        .gte('created_at', campaignSinceIso)
+        .order('id')
+        .range(from, from + PAGE_ROWS - 1);
+      if (error) throw new CallListReadError(error.message, error.code);
+      const page = rowsAs<{ contact_id: string | null; title?: string | null }>(data);
+      campaignRows.push(...page);
+      if (page.length < PAGE_ROWS) break;
+    }
+    campaignSubjects = campaignEmailSubjects(campaignRows);
+  }
+
   const meetingIds = new Set<string>();
   const calledIds = new Set<string>();
   const textedIds = new Set<string>();
+  const emailedIds = new Set<string>();
   const noAnswerIds = new Set<string>();
   const conciergeIds = new Set<string>();
   const calculatorMessageIds = new Set<string>();
@@ -473,7 +501,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
           .from('activities')
           .select('contact_id, activity_type, title, metadata')
           .in('contact_id', ids)
-          .in('activity_type', ['call', 'note', 'sms_sent'])
+          .in('activity_type', ['call', 'note', 'sms_sent', 'email_sent'])
           .gte('created_at', sinceIso),
         crm.from('notes').select('contact_id, content').in('contact_id', ids).gte('created_at', sinceIso),
         loadConciergeNotes(crm, ids),
@@ -486,6 +514,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
       const windowActivities = rowsAs<CallListActivity>(activities.data);
       for (const id of contactIdsIn(windowActivities.filter(isRepCall))) calledIds.add(id);
       for (const id of contactIdsIn(windowActivities.filter(a => a.activity_type === 'sms_sent' && smsSentByRep(a)))) textedIds.add(id);
+      for (const id of contactIdsIn(windowActivities.filter(a => emailSentByRep(a, campaignSubjects)))) emailedIds.add(id);
       for (const id of contactIdsWithNoAnswerNote(windowActivities.filter(a => a.activity_type === 'note'))) noAnswerIds.add(id);
       for (const id of contactIdsWithNoAnswerNote(rowsAs<{ contact_id: string | null; content?: string | null }>(markerNotes.data))) noAnswerIds.add(id);
 
@@ -521,6 +550,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
         hasMeeting: meetingIds.has(c.id),
         calledInWindow: calledIds.has(c.id),
         textedInWindow: textedIds.has(c.id),
+        emailedInWindow: emailedIds.has(c.id),
         noAnswerInWindow: noAnswerIds.has(c.id),
       };
       const group = callListGroup(facts, lookups, reach, now);
