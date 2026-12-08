@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import { getClientTypeOptions } from '@/lib/crmTypes';
-import { LEAD_LABELS, labelFor, type SalesBrainRun } from '@/lib/leadSignals';
+import { labelFor, leadSourceText, type SalesBrainRun } from '@/lib/leadSignals';
 import { BuyingSignalsCard } from '../LeadFacts';
 import TaskFormModal from '../../tasks/TaskFormModal';
 
@@ -553,7 +553,7 @@ export default function ContactDetailClient({
               <select value={leadSource} onChange={e => saveLeadSource(e.target.value)} autoFocus onBlur={() => setEditLeadSource(false)}
                 style={{ fontSize: 12, background: 'var(--sidebar-bg)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)', padding: '2px 6px', cursor: 'pointer' }}>
                 <option value="">— None —</option>
-                {LEAD_SOURCES.map(s => <option key={s} value={s}>{LEAD_LABELS.lead_source[s] ?? s.replace(/_/g,' ')}</option>)}
+                {LEAD_SOURCES.map(s => <option key={s} value={s}>{leadSourceText(s)}</option>)}
               </select>
             ) : (
               <span onClick={() => setEditLeadSource(true)}

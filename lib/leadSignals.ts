@@ -90,6 +90,15 @@ export function labelFor(kind: LeadFactKind, value: string | null | undefined): 
   return Object.prototype.hasOwnProperty.call(map, value) ? map[value] : value;
 }
 
+/**
+ * Lead source text for the CRM chips and pickers that already showed lead sources
+ * before the label map existed: the friendly label, or for a source without one the
+ * same plain text they showed then (underscores as spaces).
+ */
+export function leadSourceText(source: string): string {
+  return LEAD_LABELS.lead_source[source] ?? source.replace(/_/g, ' ');
+}
+
 // ── Buying-signal tier ────────────────────────────────────────────────────────
 
 /** The contact columns the tier and the facts card read. */

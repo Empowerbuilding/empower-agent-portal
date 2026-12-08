@@ -782,6 +782,8 @@ html, body {
   .contact-list-row { min-height: 44px; }
   .contact-row-name,
   .contact-row-meta { overflow-wrap: anywhere; }
-  .call-list-action { min-height: 44px; }
+  /* Row actions on the Call list, its Refresh button, and the Contacts-page link to it */
+  .call-list-action,
+  .call-list-link { min-height: 44px; }
 }
 
