@@ -328,6 +328,20 @@ export function isConsumerLead(c: { client_type?: string | null }): boolean {
   return !NON_CONSUMER_CLIENT_TYPES.includes((c.client_type ?? '').trim());
 }
 
+/**
+ * A contact whose Attom home value (`attom_avm_value`) is on record and below this
+ * amount is left off the call list. Contacts with no value on record stay on it.
+ * This is a call-list rule only; it does not change the buying-signal tier.
+ */
+export const CALL_LIST_MIN_HOME_VALUE = 250000;
+
+/** False only when a home value is on record and it is below CALL_LIST_MIN_HOME_VALUE. */
+export function passesHomeValueRule(c: { attom_avm_value?: number | null }): boolean {
+  if (c.attom_avm_value == null) return true;
+  const amount = Number(c.attom_avm_value);
+  return !Number.isFinite(amount) || amount >= CALL_LIST_MIN_HOME_VALUE;
+}
+
 export interface ContactReachFacts {
   last_contact_type?: string | null;
   last_contacted_at?: string | null;
@@ -398,17 +412,22 @@ export interface CallListLookups {
 }
 
 /** What the call-list rule needs to know about a contact beyond its facts. */
-export type CallListContactFacts = SignalFacts &
-  ContactReachFacts & { lifecycle_stage?: string | null; client_type?: string | null };
+export type CallListContactFacts = SignalFacts & ContactReachFacts & {
+  lifecycle_stage?: string | null;
+  client_type?: string | null;
+  attom_avm_value?: number | null;
+};
 
 /**
- * The call-list rule: a consumer lead (not a builder or O&G contact) that is
- * Strong or Ready, has no meeting on record, was not worked in the last
+ * The call-list rule: a consumer lead (not a builder or O&G contact) whose home
+ * value, when on record, is not below CALL_LIST_MIN_HOME_VALUE; that is Strong or
+ * Ready, has no meeting on record, was not worked in the last
  * CALL_LIST_WINDOW_DAYS (rep call, no-answer note, rep text), and is not dead.
  */
 export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, sinceMs: number): boolean {
   if (getTier(c) === 'early') return false;
   if (!isConsumerLead(c)) return false;
+  if (!passesHomeValueRule(c)) return false;
   if (c.lifecycle_stage === 'dead') return false;
   if (lookups.hasMeeting) return false;
   if (lookups.calledInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;

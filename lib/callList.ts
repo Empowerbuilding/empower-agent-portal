@@ -36,6 +36,8 @@ export interface CallListContact extends SignalFacts {
   whale_tier: string | null;
   lifecycle_stage: string | null;
   client_type?: string | null;
+  /** Attom automated home value, when one is on record */
+  attom_avm_value?: number | null;
   lead_source: string | null;
   owner_id: string | null;
   created_at: string;
@@ -63,7 +65,7 @@ const CANDIDATE_FILTER =
 
 const CANDIDATE_COLUMNS =
   'id, first_name, last_name, email, phone, lead_score, whale_score, whale_tier, lifecycle_stage, client_type, ' +
-  'lead_source, owner_id, created_at, project_stage, land_status, financing_status, budget_range, timeline, ' +
+  'lead_source, owner_id, created_at, project_stage, land_status, financing_status, budget_range, timeline, attom_avm_value, ' +
   'last_contact_type, last_contacted_at, last_sms_rep';
 
 /** PostgREST returns at most 1,000 rows per request unless told otherwise. */
@@ -148,10 +150,11 @@ async function fetchCandidates(crm: CrmClient): Promise<CallListContact[]> {
 }
 
 /**
- * Contacts to call next: consumer leads (no builders or O&G contacts) that are
- * Strong or Ready, have no meeting on record, were not worked by a rep in the
- * last 5 days and are not dead. Ready first, then Strong; inside a tier the
- * leads who finished a Design Concierge come first, then newest first.
+ * Contacts to call next: consumer leads (no builders or O&G contacts) whose home
+ * value, when on record, is not below CALL_LIST_MIN_HOME_VALUE; that are Strong or
+ * Ready, have no meeting on record, were not worked by a rep in the last 5 days
+ * and are not dead. Ready first, then Strong; inside a tier the leads who
+ * finished a Design Concierge come first, then newest first.
  * Throws when any table cannot be read.
  */
 export async function loadCallList(crmUrl: string, crmKey: string, now: number = Date.now()): Promise<CallListEntry[]> {
