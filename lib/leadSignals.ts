@@ -634,6 +634,8 @@ export type CallListContactFacts = SignalFacts & ContactReachFacts & {
   lifecycle_stage?: string | null;
   client_type?: string | null;
   attom_avm_value?: number | null;
+  /** The lead replied STOP to a text */
+  sms_opt_out?: boolean | null;
 };
 
 /**
@@ -655,13 +657,21 @@ export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, 
   // "customer" who has not booked the design session that comes with the purchase. The meeting rule
   // below already leaves out everyone who has had it.
   if (c.lifecycle_stage === 'customer' && c.lead_source !== 'shopify_order') return false;
+  // The scraped outreach list is not a source of leads: its "emails" are automatic replies.
+  if (c.lead_source === 'direct_outreach') return false;
+  // Someone who replied STOP has asked not to be contacted.
+  if (c.sms_opt_out === true) return false;
   if (lookups.hasMeeting) return false;
   if (lookups.calledInWindow || lookups.textedInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
   return true;
 }
 
-/** A lead's text reply, email or inbound call counts as reaching out for this many days. */
-export const CALL_LIST_REACH_DAYS = 180;
+/**
+ * A lead's text reply, email or inbound call counts as reaching out for this many days.
+ * 180 days put 475 leads on the list; Mitch approved the rule at about 190 leads in
+ * total, which a 60-day window gives (checked 12/7, 11:25pm).
+ */
+export const CALL_LIST_REACH_DAYS = 60;
 
 /** A lead created this recently can be on the list for its buying signals alone. */
 export const CALL_LIST_NEW_DAYS = 30;

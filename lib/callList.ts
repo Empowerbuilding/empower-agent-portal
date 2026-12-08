@@ -97,7 +97,7 @@ const CANDIDATE_FILTER =
 
 const CANDIDATE_COLUMNS =
   'id, first_name, last_name, email, phone, lead_score, whale_score, whale_tier, lifecycle_stage, client_type, ' +
-  'lead_source, owner_id, created_at, project_stage, land_status, financing_status, budget_range, timeline, attom_avm_value, ' +
+  'lead_source, owner_id, created_at, project_stage, land_status, financing_status, budget_range, timeline, attom_avm_value, sms_opt_out, ' +
   'last_contact_type, last_contacted_at, last_sms_rep';
 
 /** PostgREST returns at most 1,000 rows per request unless told otherwise. */
