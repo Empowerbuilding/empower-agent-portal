@@ -15,6 +15,7 @@ import {
   finishedDesignConcierge,
   getBuyingSignals,
   getTier,
+  isConsumerLead,
   isOnCallList,
   type BuyingSignal,
   type ConciergeNote,
@@ -34,6 +35,7 @@ export interface CallListContact extends SignalFacts {
   whale_score: number | null;
   whale_tier: string | null;
   lifecycle_stage: string | null;
+  client_type?: string | null;
   lead_source: string | null;
   owner_id: string | null;
   created_at: string;
@@ -60,7 +62,7 @@ const CANDIDATE_FILTER =
   'financing_status.in.(cash,approved,pre_approved),lead_source.eq.shopify_order';
 
 const CANDIDATE_COLUMNS =
-  'id, first_name, last_name, email, phone, lead_score, whale_score, whale_tier, lifecycle_stage, ' +
+  'id, first_name, last_name, email, phone, lead_score, whale_score, whale_tier, lifecycle_stage, client_type, ' +
   'lead_source, owner_id, created_at, project_stage, land_status, financing_status, budget_range, timeline, ' +
   'last_contact_type, last_contacted_at, last_sms_rep';
 
@@ -146,8 +148,9 @@ async function fetchCandidates(crm: CrmClient): Promise<CallListContact[]> {
 }
 
 /**
- * Contacts to call next: Strong or Ready, no meeting on record, not worked by a
- * rep in the last 5 days, not dead. Ready first, then Strong; inside a tier the
+ * Contacts to call next: consumer leads (no builders or O&G contacts) that are
+ * Strong or Ready, have no meeting on record, were not worked by a rep in the
+ * last 5 days and are not dead. Ready first, then Strong; inside a tier the
  * leads who finished a Design Concierge come first, then newest first.
  * Throws when any table cannot be read.
  */
@@ -156,8 +159,11 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   const sinceMs = now - CALL_LIST_WINDOW_DAYS * DAY_MS;
   const sinceIso = new Date(sinceMs).toISOString();
 
-  // Every row has at least one buying signal (the query below only matches those)
-  const candidates = (await fetchCandidates(crm)).filter(c => c.lifecycle_stage !== 'dead');
+  // Every row has at least one buying signal (the query below only matches those).
+  // Builders and O&G contacts are not consumer leads; measure.py leaves them out too.
+  const candidates = (await fetchCandidates(crm)).filter(
+    c => c.lifecycle_stage !== 'dead' && isConsumerLead(c),
+  );
 
   const meetingIds = new Set<string>();
   const calledIds = new Set<string>();
@@ -170,27 +176,32 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   for (let i = 0; i < candidates.length; i += LOOKUP_BATCH) {
     const ids = candidates.slice(i, i + LOOKUP_BATCH).map(c => c.id);
     batches.push(async () => {
-      // Notes are read three ways for the same contacts: any note inside the window
-      // (for the no-answer note), the Design Concierge summary notes and its source
-      // notes. `like` matches anywhere in the text, so the start is checked in code.
-      const [meetings, calls, notes, summaryNotes, sourceNotes] = await Promise.all([
+      // Meetings, then one read of `activities` inside the window for both rep calls
+      // and the no-answer marker, which is written as an `activities` note the same
+      // way the contact page's "Add Note" writes. `notes` is read for markers written
+      // there by the first version of the call list, and for the Design Concierge
+      // summary and source notes. `like` matches anywhere in the text, so the start
+      // of a note is checked in code.
+      const [meetings, activities, markerNotes, summaryNotes, sourceNotes] = await Promise.all([
         crm.from('scheduled_meetings').select('contact_id, status').in('contact_id', ids),
         crm
           .from('activities')
-          .select('contact_id')
+          .select('contact_id, activity_type, title')
           .in('contact_id', ids)
-          .eq('activity_type', 'call')
+          .in('activity_type', ['call', 'note'])
           .gte('created_at', sinceIso),
         crm.from('notes').select('contact_id, content').in('contact_id', ids).gte('created_at', sinceIso),
         crm.from('notes').select('contact_id, content, created_at').in('contact_id', ids).like('content', `${CONCIERGE_SUMMARY_PREFIX}*`),
         crm.from('notes').select('contact_id, content, created_at').in('contact_id', ids).like('content', `${CONCIERGE_SOURCE_PREFIX}*`),
       ]);
-      const failed = [meetings, calls, notes, summaryNotes, sourceNotes].find(r => r.error);
+      const failed = [meetings, activities, markerNotes, summaryNotes, sourceNotes].find(r => r.error);
       if (failed?.error) throw new CallListReadError(failed.error.message, failed.error.code);
 
       for (const id of contactIdsWithMeeting(rowsAs<{ contact_id: string | null; status?: string | null }>(meetings.data))) meetingIds.add(id);
-      for (const id of contactIdsIn(rowsAs<{ contact_id: string | null }>(calls.data))) calledIds.add(id);
-      for (const id of contactIdsWithNoAnswerNote(rowsAs<{ contact_id: string | null; content?: string | null }>(notes.data))) noAnswerIds.add(id);
+      const windowActivities = rowsAs<{ contact_id: string | null; activity_type?: string | null; title?: string | null }>(activities.data);
+      for (const id of contactIdsIn(windowActivities.filter(a => a.activity_type === 'call'))) calledIds.add(id);
+      for (const id of contactIdsWithNoAnswerNote(windowActivities.filter(a => a.activity_type === 'note'))) noAnswerIds.add(id);
+      for (const id of contactIdsWithNoAnswerNote(rowsAs<{ contact_id: string | null; content?: string | null }>(markerNotes.data))) noAnswerIds.add(id);
 
       // Group both note lookups by contact, then apply the finished-Concierge rule
       const conciergeNotes = new Map<string, ConciergeNote[]>();

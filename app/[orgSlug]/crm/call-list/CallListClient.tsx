@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
-import { NO_ANSWER_NOTE, leadSourceText } from '@/lib/leadSignals';
+import { leadSourceText, noAnswerNoteRow } from '@/lib/leadSignals';
 import { loadCallList, type CallListEntry } from '@/lib/callList';
 import { LeadScoreBadge, LifecyclePill, OwnerBadge, WhaleBadge } from '../contacts/ContactBadges';
 import { ContactTierBadge, FactChip } from '../contacts/LeadFacts';
@@ -66,13 +66,14 @@ export default function CallListClient({ entries: initialEntries, error: initial
     setEntries(prev => prev.filter(e => e.id !== id));
   }
 
-  // Writes a `notes` table row with the content the call-list rule looks for, so the lead
-  // leaves the list until the note is 5 days old. The contact page lists these rows under Notes.
+  // Writes the same kind of row the contact page's "Add Note" writes (an `activities`
+  // note) with the text the call-list rule looks for, so the lead leaves the list
+  // until the note is 5 days old. The contact page lists it under Notes.
   async function markNoAnswer(entry: CallListEntry) {
     if (busyId) return;
     setBusyId(entry.id);
     setActionError(null);
-    const { error } = await crm.from('notes').insert({ contact_id: entry.id, content: NO_ANSWER_NOTE });
+    const { error } = await crm.from('activities').insert(noAnswerNoteRow(entry.id));
     setBusyId(null);
     if (error) {
       setActionError(`Couldn't record "no answer" for ${fullName(entry)}: ${error.message}`);

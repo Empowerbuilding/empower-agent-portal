@@ -300,11 +300,33 @@ export function finishedDesignConcierge(notes: ReadonlyArray<ConciergeNote>): De
 export const CALL_LIST_WINDOW_DAYS = 5;
 
 /**
- * Exact content of the note written when a rep calls and nobody answers. A contact
- * with a `notes` row newer than the window whose content starts with this text is
- * left off the list, and comes back once the note is older than the window.
+ * Exact text of the note written when a rep calls and nobody answers. A contact
+ * with such a note inside the window is left off the list, and comes back once
+ * the note is older than the window.
  */
 export const NO_ANSWER_NOTE = 'Call list: called, no answer';
+
+/**
+ * The row written for a no-answer call. It is the same kind of row the contact
+ * page's own "Add Note" writes (an `activities` row of type `note`), so it shows
+ * in the contact's Notes list and the call-list rule reads it back.
+ */
+export function noAnswerNoteRow(contactId: string, createdAt: string = new Date().toISOString()) {
+  return {
+    contact_id: contactId,
+    activity_type: 'note',
+    title: NO_ANSWER_NOTE,
+    created_at: createdAt,
+  };
+}
+
+/** Client types that are not consumer leads. The plan's weekly check (measure.py) leaves them out the same way. */
+const NON_CONSUMER_CLIENT_TYPES = ['builder', 'o&g'];
+
+/** False for builders and O&G contacts: the call list is for consumer leads. */
+export function isConsumerLead(c: { client_type?: string | null }): boolean {
+  return !NON_CONSUMER_CLIENT_TYPES.includes((c.client_type ?? '').trim());
+}
 
 export interface ContactReachFacts {
   last_contact_type?: string | null;
@@ -318,9 +340,13 @@ function toTime(value: string | null | undefined): number | null {
   return Number.isNaN(time) ? null : time;
 }
 
-/** A rep (not the auto-responder) texted this contact on or after `sinceMs`. */
+/**
+ * A rep texted this contact on or after `sinceMs`. Only a text that carries a
+ * rep's name counts: no name (null or empty) and the auto-responder (`auto`) do not.
+ */
 export function repTextedSince(c: ContactReachFacts, sinceMs: number): boolean {
-  if (c.last_contact_type !== 'sms_sent' || c.last_sms_rep === 'auto') return false;
+  const rep = (c.last_sms_rep ?? '').trim();
+  if (c.last_contact_type !== 'sms_sent' || rep === '' || rep.toLowerCase() === 'auto') return false;
   const time = toTime(c.last_contacted_at);
   return time != null && time >= sinceMs;
 }
@@ -340,13 +366,16 @@ export function contactIdsWithMeeting(
   return ids;
 }
 
-/** `notes` rows → ids with a note whose content starts with NO_ANSWER_NOTE */
+/**
+ * Note rows → ids whose note is the no-answer marker. Reads an `activities` note
+ * (`title`) and a `notes` row (`content`) alike.
+ */
 export function contactIdsWithNoAnswerNote(
-  rows: ReadonlyArray<{ contact_id: string | null; content?: string | null }>,
+  rows: ReadonlyArray<{ contact_id: string | null; content?: string | null; title?: string | null }>,
 ): Set<string> {
   const ids = new Set<string>();
   for (const row of rows) {
-    if (row.contact_id && isNoAnswerNote(row.content)) ids.add(row.contact_id);
+    if (row.contact_id && (isNoAnswerNote(row.title) || isNoAnswerNote(row.content))) ids.add(row.contact_id);
   }
   return ids;
 }
@@ -364,20 +393,22 @@ export interface CallListLookups {
   hasMeeting: boolean;
   /** a `call` activity inside the window */
   calledInWindow: boolean;
-  /** a `notes` row inside the window whose content starts with NO_ANSWER_NOTE */
+  /** the no-answer marker inside the window: an `activities` note, or a `notes` row */
   noAnswerInWindow: boolean;
 }
 
+/** What the call-list rule needs to know about a contact beyond its facts. */
+export type CallListContactFacts = SignalFacts &
+  ContactReachFacts & { lifecycle_stage?: string | null; client_type?: string | null };
+
 /**
- * The call-list rule: Strong or Ready, no meeting on record, not worked in the
- * last CALL_LIST_WINDOW_DAYS (rep call, no-answer note, rep text), and not dead.
+ * The call-list rule: a consumer lead (not a builder or O&G contact) that is
+ * Strong or Ready, has no meeting on record, was not worked in the last
+ * CALL_LIST_WINDOW_DAYS (rep call, no-answer note, rep text), and is not dead.
  */
-export function isOnCallList(
-  c: SignalFacts & ContactReachFacts & { lifecycle_stage?: string | null },
-  lookups: CallListLookups,
-  sinceMs: number,
-): boolean {
+export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, sinceMs: number): boolean {
   if (getTier(c) === 'early') return false;
+  if (!isConsumerLead(c)) return false;
   if (c.lifecycle_stage === 'dead') return false;
   if (lookups.hasMeeting) return false;
   if (lookups.calledInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
