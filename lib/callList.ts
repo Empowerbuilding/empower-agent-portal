@@ -1,4 +1,4 @@
-// Loads the call list shown on the Contacts page.
+// Loads the Call list.
 //
 // The rule itself lives in ./leadSignals (pure). This file only reads: contacts
 // with at least one buying signal first, then — only for those — meetings, call
@@ -6,14 +6,18 @@
 import { createClient } from '@supabase/supabase-js';
 import {
   CALL_LIST_WINDOW_DAYS,
+  CONCIERGE_SOURCE_PREFIX,
+  CONCIERGE_SUMMARY_PREFIX,
   compareCallListOrder,
   contactIdsIn,
   contactIdsWithMeeting,
   contactIdsWithNoAnswerNote,
+  finishedDesignConcierge,
   getBuyingSignals,
   getTier,
   isOnCallList,
   type BuyingSignal,
+  type ConciergeNote,
   type SignalFacts,
   type Tier,
 } from './leadSignals';
@@ -47,8 +51,9 @@ export interface CallListEntry extends CallListContact {
 }
 
 /**
- * Contacts with at least one buying signal. The tier itself is computed in
- * leadSignals, so this only keeps the rows that could possibly qualify.
+ * Contacts with at least one of the four column signals. Each one could reach
+ * Strong or Ready (with a finished Design Concierge when it has only one), so
+ * each one gets the notes lookup; the tier itself is computed in leadSignals.
  */
 const CANDIDATE_FILTER =
   'project_stage.in.(concept_budget,ready_for_bid),land_status.in.(owned,under_contract),' +
@@ -65,10 +70,47 @@ const CANDIDATE_PAGE = 1000;
 /** Meeting, activity and note lookups run for this many contacts at a time. */
 export const LOOKUP_BATCH = 100;
 
+/** Lookup batches in flight at the same time (five requests each) */
+const LOOKUP_CONCURRENCY = 3;
+
 const DAY_MS = 86_400_000;
+
+/** Whole days between a contact's creation and `now`; null for an unreadable date */
+function ageInDays(createdAt: string, now: number): number | null {
+  const created = new Date(createdAt).getTime();
+  return Number.isNaN(created) ? null : Math.floor((now - created) / DAY_MS);
+}
+
+/** Runs `tasks` with at most `limit` in flight. If one fails, the rest are not started and its error is thrown. */
+async function runInParallel(tasks: ReadonlyArray<() => Promise<void>>, limit: number): Promise<void> {
+  let next = 0;
+  let stopped = false;
+  const worker = async (): Promise<void> => {
+    while (!stopped && next < tasks.length) {
+      const task = tasks[next++];
+      try {
+        await task();
+      } catch (err) {
+        stopped = true;
+        throw err;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
+}
 
 function rowsAs<T>(data: unknown): T[] {
   return Array.isArray(data) ? (data as T[]) : [];
+}
+
+/** A table could not be read. `code` is the Postgres/PostgREST code (42703 = a column this CRM does not have) */
+export class CallListReadError extends Error {
+  code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'CallListReadError';
+    this.code = code;
+  }
 }
 
 function connect(crmUrl: string, crmKey: string) {
@@ -92,7 +134,7 @@ async function fetchCandidates(crm: CrmClient): Promise<CallListContact[]> {
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
       .range(offset, offset + CANDIDATE_PAGE - 1);
-    if (error) throw new Error(error.message);
+    if (error) throw new CallListReadError(error.message, error.code);
     const rows = rowsAs<CallListContact>(data);
     if (total == null) total = count ?? null;
     if (rows.length === 0) return out;
@@ -103,13 +145,10 @@ async function fetchCandidates(crm: CrmClient): Promise<CallListContact[]> {
   }
 }
 
-function isCallListTier(tier: Tier): tier is CallListTier {
-  return tier !== 'early';
-}
-
 /**
  * Contacts to call next: Strong or Ready, no meeting on record, not worked by a
- * rep in the last 5 days, not dead. Ready first, then Strong, newest first.
+ * rep in the last 5 days, not dead. Ready first, then Strong; inside a tier the
+ * leads who finished a Design Concierge come first, then newest first.
  * Throws when any table cannot be read.
  */
 export async function loadCallList(crmUrl: string, crmKey: string, now: number = Date.now()): Promise<CallListEntry[]> {
@@ -117,35 +156,59 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   const sinceMs = now - CALL_LIST_WINDOW_DAYS * DAY_MS;
   const sinceIso = new Date(sinceMs).toISOString();
 
-  const candidates = (await fetchCandidates(crm)).filter(
-    c => getTier(c) !== 'early' && c.lifecycle_stage !== 'dead',
-  );
+  // Every row has at least one buying signal (the query below only matches those)
+  const candidates = (await fetchCandidates(crm)).filter(c => c.lifecycle_stage !== 'dead');
 
   const meetingIds = new Set<string>();
   const calledIds = new Set<string>();
   const noAnswerIds = new Set<string>();
+  const conciergeIds = new Set<string>();
 
+  // The lookups run a few batches at a time (five requests per batch). One failed
+  // batch stops the remaining ones and its error is thrown here.
+  const batches: Array<() => Promise<void>> = [];
   for (let i = 0; i < candidates.length; i += LOOKUP_BATCH) {
     const ids = candidates.slice(i, i + LOOKUP_BATCH).map(c => c.id);
-    const [meetings, calls, notes] = await Promise.all([
-      crm.from('scheduled_meetings').select('contact_id, status').in('contact_id', ids),
-      crm
-        .from('activities')
-        .select('contact_id')
-        .in('contact_id', ids)
-        .eq('activity_type', 'call')
-        .gte('created_at', sinceIso),
-      crm.from('notes').select('contact_id, content').in('contact_id', ids).gte('created_at', sinceIso),
-    ]);
-    const failed = [meetings, calls, notes].find(r => r.error);
-    if (failed?.error) throw new Error(failed.error.message);
+    batches.push(async () => {
+      // Notes are read three ways for the same contacts: any note inside the window
+      // (for the no-answer note), the Design Concierge summary notes and its source
+      // notes. `like` matches anywhere in the text, so the start is checked in code.
+      const [meetings, calls, notes, summaryNotes, sourceNotes] = await Promise.all([
+        crm.from('scheduled_meetings').select('contact_id, status').in('contact_id', ids),
+        crm
+          .from('activities')
+          .select('contact_id')
+          .in('contact_id', ids)
+          .eq('activity_type', 'call')
+          .gte('created_at', sinceIso),
+        crm.from('notes').select('contact_id, content').in('contact_id', ids).gte('created_at', sinceIso),
+        crm.from('notes').select('contact_id, content, created_at').in('contact_id', ids).like('content', `${CONCIERGE_SUMMARY_PREFIX}*`),
+        crm.from('notes').select('contact_id, content, created_at').in('contact_id', ids).like('content', `${CONCIERGE_SOURCE_PREFIX}*`),
+      ]);
+      const failed = [meetings, calls, notes, summaryNotes, sourceNotes].find(r => r.error);
+      if (failed?.error) throw new CallListReadError(failed.error.message, failed.error.code);
 
-    for (const id of contactIdsWithMeeting(rowsAs<{ contact_id: string | null; status?: string | null }>(meetings.data))) meetingIds.add(id);
-    for (const id of contactIdsIn(rowsAs<{ contact_id: string | null }>(calls.data))) calledIds.add(id);
-    for (const id of contactIdsWithNoAnswerNote(rowsAs<{ contact_id: string | null; content?: string | null }>(notes.data))) noAnswerIds.add(id);
+      for (const id of contactIdsWithMeeting(rowsAs<{ contact_id: string | null; status?: string | null }>(meetings.data))) meetingIds.add(id);
+      for (const id of contactIdsIn(rowsAs<{ contact_id: string | null }>(calls.data))) calledIds.add(id);
+      for (const id of contactIdsWithNoAnswerNote(rowsAs<{ contact_id: string | null; content?: string | null }>(notes.data))) noAnswerIds.add(id);
+
+      // Group both note lookups by contact, then apply the finished-Concierge rule
+      const conciergeNotes = new Map<string, ConciergeNote[]>();
+      for (const row of [...rowsAs<ConciergeNote>(summaryNotes.data), ...rowsAs<ConciergeNote>(sourceNotes.data)]) {
+        if (!row.contact_id) continue;
+        const list = conciergeNotes.get(row.contact_id);
+        if (list) list.push(row);
+        else conciergeNotes.set(row.contact_id, [row]);
+      }
+      for (const [id, rows] of conciergeNotes) {
+        if (finishedDesignConcierge(rows)) conciergeIds.add(id);
+      }
+    });
   }
+  await runInParallel(batches, LOOKUP_CONCURRENCY);
 
   return candidates
+    .map(c => ({ ...c, design_concierge: conciergeIds.has(c.id) }))
     .filter(c =>
       isOnCallList(
         c,
@@ -157,15 +220,10 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
         sinceMs,
       ),
     )
-    .map(c => {
-      const created = new Date(c.created_at).getTime();
-      return {
-        ...c,
-        tier: getTier(c),
-        signals: getBuyingSignals(c),
-        ageDays: Number.isNaN(created) ? null : Math.floor((now - created) / DAY_MS),
-      };
+    .flatMap((c): CallListEntry[] => {
+      const tier = getTier(c);
+      if (tier === 'early') return [];
+      return [{ ...c, design_concierge: c.design_concierge === true, tier, signals: getBuyingSignals(c), ageDays: ageInDays(c.created_at, now) }];
     })
-    .filter((c): c is CallListEntry => isCallListTier(c.tier))
     .sort(compareCallListOrder);
 }

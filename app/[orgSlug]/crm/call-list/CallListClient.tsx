@@ -226,9 +226,9 @@ export default function CallListClient({ entries: initialEntries, error: initial
               Mark <strong style={{ color: 'var(--text)' }}>{fullName(confirmNotInterested)}</strong> as not interested? Their lifecycle stage will be set to Dead and they will leave the call list.
             </div>
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-              <button onClick={() => setConfirmNotInterested(null)}
+              <button onClick={() => setConfirmNotInterested(null)} className="call-list-action"
                 style={{ padding: '8px 16px', background: 'none', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--muted)', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
-              <button onClick={() => markNotInterested(confirmNotInterested)} disabled={busyId != null}
+              <button onClick={() => markNotInterested(confirmNotInterested)} disabled={busyId != null} className="call-list-action"
                 style={{ padding: '8px 16px', background: '#ef4444', border: 'none', borderRadius: 6, color: '#fff', fontWeight: 600, cursor: 'pointer', fontSize: 13, opacity: busyId != null ? 0.5 : 1 }}>
                 {busyId != null ? 'Saving…' : 'Not interested'}
               </button>

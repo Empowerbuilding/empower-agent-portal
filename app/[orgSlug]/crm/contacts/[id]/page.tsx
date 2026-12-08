@@ -5,6 +5,7 @@ import { createClient } from '@/lib/supabase/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import ContactDetailClient from './ContactDetailClient';
 import { crmProxyUrl, CRM_PROXY_KEY } from '@/lib/crm-proxy';
+import { CONCIERGE_SOURCE_PREFIX, CONCIERGE_SUMMARY_PREFIX, finishedDesignConcierge } from '@/lib/leadSignals';
 
 export default async function ContactDetailPage({ params }: { params: Promise<{ orgSlug: string; id: string }> }) {
   const { orgSlug, id } = await params;
@@ -34,6 +35,14 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
     ...contact,
     companies: Array.isArray(contact.companies) ? (contact.companies[0] ?? null) : contact.companies,
   };
+
+  // Design Concierge (fifth buying signal): the contact's summary note and its source
+  // note. Read apart from the newest 30 notes below, which may be newer than both.
+  // `like` matches anywhere in the text, so the start of each note is checked in code.
+  const conciergeNotes = Promise.all([
+    crm.from('notes').select('content, created_at').eq('contact_id', id).like('content', `${CONCIERGE_SUMMARY_PREFIX}*`).then(r => r.data ?? []),
+    crm.from('notes').select('content, created_at').eq('contact_id', id).like('content', `${CONCIERGE_SOURCE_PREFIX}*`).then(r => r.data ?? []),
+  ]);
 
   // Parallel fetches
   const [
@@ -67,6 +76,9 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
     crm.from('salesbrain_runs').select('grade, source, created_at, output').eq('contact_id', id).order('created_at', { ascending: false }).limit(1),
   ]);
 
+  const [conciergeSummaryNotes, conciergeSourceNotes] = await conciergeNotes;
+  const designConcierge = finishedDesignConcierge([...conciergeSummaryNotes, ...conciergeSourceNotes]);
+
   const allDeals = dealsRaw.data ?? [];
   // Primary active deal = first non-complete/non-lost (drives stage-move buttons)
   const deal = allDeals.find((d: any) => d.stage !== 'complete' && d.stage !== 'lost') ?? null;
@@ -89,6 +101,7 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
       meetings={(meetingsRes as any).data ?? []}
       transcripts={(transcriptsRes as any).data ?? []}
       salesBrainRun={salesBrainRes.data?.[0] ?? null}
+      designConcierge={designConcierge}
       users={usersRes.data ?? []}
       ownerMap={ownerMap}
       orgSlug={orgSlug}

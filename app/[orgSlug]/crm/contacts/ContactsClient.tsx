@@ -40,17 +40,22 @@ interface Props {
   crmKey: string;
   ownerMap?: Record<string, string>;
   users?: { id: string; name: string }[];
+  /** False when this organisation's CRM has no lead-fact columns: no tier badge, and list queries skip them */
+  tierColumns?: boolean;
 }
-
 
 const PAGE_SIZE = 50;
 
-/** Columns every list query reads (the server query in page.tsx selects the same ones). */
-const CONTACT_COLUMNS = 'id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at, project_stage, land_status, financing_status, budget_range, timeline, companies(name)';
+// Columns every list query reads (the server query in page.tsx builds the same two lists).
+const LIST_COLUMNS = 'id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at';
+const FACT_COLUMNS = 'project_stage, land_status, financing_status, budget_range, timeline';
+const CONTACT_COLUMNS = `${LIST_COLUMNS}, ${FACT_COLUMNS}, companies(name)`;
+const CONTACT_COLUMNS_WITHOUT_FACTS = `${LIST_COLUMNS}, companies(name)`;
 
-export default function ContactsClient({ contacts: initialContacts, totalCount, orgSlug, crmUrl, crmKey, ownerMap = {}, users = [] }: Props) {
+export default function ContactsClient({ contacts: initialContacts, totalCount, orgSlug, crmUrl, crmKey, ownerMap = {}, users = [], tierColumns = true }: Props) {
   const router = useRouter();
   const crm = createClient(crmUrl, crmKey);
+  const contactColumns = tierColumns ? CONTACT_COLUMNS : CONTACT_COLUMNS_WITHOUT_FACTS;
 
   const [search, setSearch] = useState('');
   const [lifecycleFilter, setLifecycleFilter] = useState('');
@@ -91,7 +96,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
     debounceRef.current = setTimeout(async () => {
       let query = crm
         .from('contacts')
-        .select(CONTACT_COLUMNS)
+        .select(contactColumns)
         .order('created_at', { ascending: false })
         .limit(1000);
 
@@ -113,7 +118,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
       setSearching(false);
       setPage(0);
     }, 300);
-  }, [search, lifecycleFilter]);
+  }, [search, lifecycleFilter, contactColumns]);
 
   // Load more handler
   const loadMore = async () => {
@@ -121,7 +126,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
     setLoadingMore(true);
     const { data } = await crm
       .from('contacts')
-      .select(CONTACT_COLUMNS)
+      .select(contactColumns)
       .order('created_at', { ascending: false })
       .range(allContacts.length, allContacts.length + 499);
     const normalized = (data ?? []).map((c: any) => ({
@@ -487,7 +492,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
               {/* Badge row: spreads horizontally */}
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <LeadScoreBadge score={c.lead_score} />
-                <ContactTierBadge contact={c} />
+                {tierColumns && <ContactTierBadge contact={c} />}
                 <WhaleBadge tier={c.whale_tier} score={c.whale_score} />
                 <OwnerBadge ownerId={c.owner_id} ownerMap={ownerMap} />
               </div>

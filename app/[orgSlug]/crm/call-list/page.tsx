@@ -3,8 +3,12 @@ import { notFound, redirect } from 'next/navigation';
 import { createClient } from '@/lib/supabase/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import CallListClient from './CallListClient';
-import { loadCallList, type CallListEntry } from '@/lib/callList';
+import { CallListReadError, loadCallList, type CallListEntry } from '@/lib/callList';
 import { crmProxyUrl, CRM_PROXY_KEY } from '@/lib/crm-proxy';
+
+// Postgres: undefined_column — this organisation's CRM has no lead-fact columns
+const MISSING_COLUMN_MESSAGE =
+  'This organisation\'s CRM does not record lead facts (stage, land, financing, budget, timeline), so there is no call list for it.';
 
 export default async function CallListPage({ params }: { params: Promise<{ orgSlug: string }> }) {
   const { orgSlug } = await params;
@@ -25,7 +29,7 @@ export default async function CallListPage({ params }: { params: Promise<{ orgSl
   try {
     entries = await loadCallList(org.crm_supabase_url, org.crm_supabase_key);
   } catch (err) {
-    error = err instanceof Error ? err.message : String(err);
+    error = err instanceof CallListReadError && err.code === '42703' ? MISSING_COLUMN_MESSAGE : err instanceof Error ? err.message : String(err);
     console.error('[CALL LIST PAGE] load failed:', error);
   }
 

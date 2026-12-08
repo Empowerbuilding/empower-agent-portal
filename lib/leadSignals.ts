@@ -22,6 +22,9 @@ export const LEAD_LABELS: Record<LeadFactKind, Record<string, string>> = {
     gathering_ideas: 'Gathering ideas',
     concept_budget: 'Needs concept and budget',
     ready_for_bid: 'Ready to bid',
+    just_researching: 'Just researching',
+    design_interest: 'Design interest',
+    initial_inquiry: 'Initial inquiry',
   },
   land_status: {
     owned: 'Owns land',
@@ -37,27 +40,31 @@ export const LEAD_LABELS: Record<LeadFactKind, Record<string, string>> = {
     needs_help: 'Needs a lender',
     needs_lender: 'Needs a lender',
   },
+  // Each stored value keeps its own label, so a lead's exact answer is never
+  // widened or narrowed to a nearby band from the other vocabulary.
   budget_range: {
-    under_150k: 'Under $300k',
+    under_150k: 'Under $150k',
     '<300k': 'Under $300k',
+    '<500k': 'Under $500k',
     '150_300k': '$150k to $300k',
+    '300k-500k': '$300k to $500k',
     '300_600k': '$300k to $600k',
-    '300k-500k': '$300k to $600k',
+    '300k_plus': '$300k+',
+    '500k-700k': '$500k to $700k',
     '600k_1m': '$600k to $1M',
-    '500k-700k': '$600k to $1M',
-    '700k-1m': '$600k to $1M',
-    '1m_3m': '$1M+',
+    '700k-1m': '$700k to $1M',
     '1m+': '$1M+',
+    '1m_3m': '$1M to $3M',
     '3m_plus': '$3M+',
     unsure: 'Unsure',
   },
   timeline: {
     '0_3mo': '0 to 3 months',
-    asap: '0 to 3 months',
-    '1-3mo': '0 to 3 months',
+    asap: 'As soon as possible',
+    '1-3mo': '1 to 3 months',
     '3_12mo': '3 to 12 months',
-    '3-6mo': '3 to 12 months',
-    '6-12mo': '3 to 12 months',
+    '3-6mo': '3 to 6 months',
+    '6-12mo': '6 to 12 months',
     '12mo+': '12+ months',
     exploring: 'Just exploring',
   },
@@ -109,9 +116,11 @@ export interface SignalFacts {
   lead_source?: string | null;
   budget_range?: string | null;
   timeline?: string | null;
+  /** The contact has a finished Design Concierge (see `finishedDesignConcierge`) */
+  design_concierge?: boolean | null;
 }
 
-export type SignalKey = 'stage' | 'land' | 'financing' | 'purchase';
+export type SignalKey = 'stage' | 'land' | 'financing' | 'purchase' | 'concierge';
 
 export interface BuyingSignal {
   key: SignalKey;
@@ -127,8 +136,8 @@ export const TIER_LABELS: Record<Tier, string> = {
   early: 'Early',
 };
 
-/** How many buying signals a contact can have (stage, land, financing, purchase). */
-export const BUYING_SIGNAL_TOTAL = 4;
+/** How many buying signals a contact can have (stage, land, financing, purchase, Design Concierge). */
+export const BUYING_SIGNAL_TOTAL = 5;
 
 /** Higher rank sorts first. */
 export const TIER_RANK: Record<Tier, number> = {
@@ -165,6 +174,9 @@ export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
   if (c.lead_source === PURCHASE_SOURCE) {
     signals.push({ key: 'purchase', label: labelFor('lead_source', PURCHASE_SOURCE) });
   }
+  if (c.design_concierge === true) {
+    signals.push({ key: 'concierge', label: DESIGN_CONCIERGE_LABEL });
+  }
   return signals;
 }
 
@@ -181,6 +193,24 @@ export function hasAnsweredQuestions(c: SignalFacts): boolean {
   return [c.project_stage, c.land_status, c.financing_status, c.budget_range, c.timeline].some(isFilled);
 }
 
+/** The five qualification questions whose answers show on the contact page */
+export const FACT_KINDS: LeadFactKind[] = [
+  'project_stage',
+  'land_status',
+  'financing_status',
+  'budget_range',
+  'timeline',
+];
+
+/**
+ * True when a contact row carries the five fact columns (empty or not). CRMs
+ * provisioned without them (some organisations in this portal) return no such
+ * keys, and their pages show no tier or fact chips.
+ */
+export function hasFactColumns(contact: object): boolean {
+  return FACT_KINDS.some(kind => kind in contact);
+}
+
 export interface TierInfo {
   tier: Tier;
   /** "Ready", "Strong", "Early" or "Not rated yet" */
@@ -195,12 +225,73 @@ export function getTierInfo(c: SignalFacts): TierInfo {
   return { tier, label, signals };
 }
 
-/** Ready first, then Strong; newest first inside each tier. */
+/** Ready first, then Strong; leads who finished a Design Concierge first inside a tier, then newest first. */
 export function compareCallListOrder(
-  a: { tier: Tier; created_at: string },
-  b: { tier: Tier; created_at: string },
+  a: { tier: Tier; created_at: string; design_concierge?: boolean | null },
+  b: { tier: Tier; created_at: string; design_concierge?: boolean | null },
 ): number {
-  return TIER_RANK[b.tier] - TIER_RANK[a.tier] || b.created_at.localeCompare(a.created_at);
+  return (
+    TIER_RANK[b.tier] - TIER_RANK[a.tier] ||
+    Number(b.design_concierge === true) - Number(a.design_concierge === true) ||
+    b.created_at.localeCompare(a.created_at)
+  );
+}
+
+// ── Design Concierge (fifth buying signal) ────────────────────────────────────
+
+/** Chip text for the Design Concierge signal */
+export const DESIGN_CONCIERGE_LABEL = 'Design Concierge';
+
+/** A finished Design Concierge leaves a summary note that starts with this text */
+export const CONCIERGE_SUMMARY_PREFIX = 'Summary:';
+
+/** …and a note that starts with this text */
+export const CONCIERGE_SOURCE_PREFIX = 'Source: Design Concierge';
+
+/** A `notes` row, as the Design Concierge lookups read it */
+export interface ConciergeNote {
+  contact_id?: string | null;
+  content?: string | null;
+  created_at?: string | null;
+}
+
+/** What a finished Design Concierge adds to a contact's facts */
+export interface DesignConciergeFact {
+  /** Full text of the summary note (it starts with "Summary:") */
+  summary: string;
+  created_at: string | null;
+}
+
+const noteText = (note: ConciergeNote): string | null =>
+  typeof note?.content === 'string' ? note.content : null;
+
+/**
+ * A contact has finished a Design Concierge when it has one note whose content
+ * starts with "Summary:" and another that starts with "Source: Design Concierge".
+ * (A single note that starts with "Summary:" and also carries the source line
+ * counts for both.) Returns the newest summary note, or null.
+ */
+export function finishedDesignConcierge(notes: ReadonlyArray<ConciergeNote>): DesignConciergeFact | null {
+  const trimmed = (note: ConciergeNote) => noteText(note)?.trimStart() ?? null;
+  const isSummary = (note: ConciergeNote) => trimmed(note)?.startsWith(CONCIERGE_SUMMARY_PREFIX) ?? false;
+  const isSource = (note: ConciergeNote) => {
+    const text = trimmed(note);
+    if (!text) return false;
+    return (
+      text.startsWith(CONCIERGE_SOURCE_PREFIX) ||
+      (isSummary(note) &&
+        text.split('\n').some(line => line.trimStart().startsWith(CONCIERGE_SOURCE_PREFIX)))
+    );
+  };
+  if (!notes.some(isSource)) return null;
+  let newest: ConciergeNote | null = null;
+  for (const note of notes) {
+    if (!isSummary(note)) continue;
+    if (!newest || String(note.created_at ?? '').localeCompare(String(newest.created_at ?? '')) > 0) {
+      newest = note;
+    }
+  }
+  return newest ? { summary: noteText(newest) ?? '', created_at: newest.created_at ?? null } : null;
 }
 
 // ── Call list ─────────────────────────────────────────────────────────────────

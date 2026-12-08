@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import { getClientTypeOptions } from '@/lib/crmTypes';
-import { labelFor, leadSourceText, type SalesBrainRun } from '@/lib/leadSignals';
+import { hasFactColumns, labelFor, leadSourceText, type DesignConciergeFact, type SalesBrainRun } from '@/lib/leadSignals';
 import { BuyingSignalsCard } from '../LeadFacts';
 import TaskFormModal from '../../tasks/TaskFormModal';
 
@@ -85,12 +85,15 @@ interface Props {
   crmNotes?: any[];
   /** Latest salesbrain_runs row, or null when the contact has never been graded */
   salesBrainRun?: SalesBrainRun | null;
+  /** The contact's finished Design Concierge (fifth buying signal), or null */
+  designConcierge?: DesignConciergeFact | null;
 }
 
 export default function ContactDetailClient({
   contact, activities: initActivities, allActivities, tasks: initTasks, completedTasks: initCompletedTasks = [], deal: initDeal,
   deals = [], allDeals = [], meetings, users, ownerMap, orgSlug, crmUrl, crmKey, crmNotes = [], transcripts = [],
   salesBrainRun = null,
+  designConcierge = null,
 }: Props) {
   const router = useRouter();
   const crm = createClient(crmUrl, crmKey);
@@ -616,8 +619,16 @@ export default function ContactDetailClient({
         </div>
       </div>
 
-      {/* ── Buying signals: tier, form answers, latest Sales Brain run ── */}
-      <BuyingSignalsCard contact={contactData} salesBrainRun={salesBrainRun} />
+      {/* ── Buying signals: tier, form answers, finished Design Concierge, latest Sales Brain run ──
+          CRMs without the lead-fact columns show the card only for a finished Design Concierge ── */}
+      {(hasFactColumns(contactData) || designConcierge) && (
+        <BuyingSignalsCard
+          contact={contactData}
+          salesBrainRun={salesBrainRun}
+          designConcierge={designConcierge}
+          showFactChips={hasFactColumns(contactData)}
+        />
+      )}
 
       {/* ── Enrichment ── */}
       <div style={sectionStyle}>
