@@ -2,8 +2,11 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import { getClientTypeOptions } from '@/lib/crmTypes';
+import { LEAD_LABELS, labelFor, type SalesBrainRun } from '@/lib/leadSignals';
+import { BuyingSignalsCard } from '../LeadFacts';
 import TaskFormModal from '../../tasks/TaskFormModal';
 
 const TASK_PRIORITIES = ['low', 'medium', 'high', 'urgent'];
@@ -80,11 +83,14 @@ interface Props {
   crmUrl: string;
   crmKey: string;
   crmNotes?: any[];
+  /** Latest salesbrain_runs row, or null when the contact has never been graded */
+  salesBrainRun?: SalesBrainRun | null;
 }
 
 export default function ContactDetailClient({
   contact, activities: initActivities, allActivities, tasks: initTasks, completedTasks: initCompletedTasks = [], deal: initDeal,
   deals = [], allDeals = [], meetings, users, ownerMap, orgSlug, crmUrl, crmKey, crmNotes = [], transcripts = [],
+  salesBrainRun = null,
 }: Props) {
   const router = useRouter();
   const crm = createClient(crmUrl, crmKey);
@@ -136,6 +142,8 @@ export default function ContactDetailClient({
 
   // Add to Pipeline modal
   const [showAddDeal, setShowAddDeal] = useState(false);
+  // Phone-width header: Edit, + Pipeline and Delete sit in the ⋯ menu
+  const [moreOpen, setMoreOpen] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -268,6 +276,12 @@ export default function ContactDetailClient({
     setSavingOwner(false);
   }
 
+  // Enter edit mode with the current values pre-filled (header Edit button and the phone ⋯ menu)
+  function startEdit() {
+    setEditFields({ first_name: contactData.first_name ?? '', last_name: contactData.last_name ?? '', phone: contactData.phone ?? '', email: contactData.email ?? '' });
+    setEditMode(true);
+  }
+
   async function changeLifecycle(newStage: string) {
     setSavingLifecycle(true);
     setLifecycle(newStage);
@@ -372,6 +386,12 @@ export default function ContactDetailClient({
     fontSize: 13, width: '100%', boxSizing: 'border-box',
   };
 
+  const moreMenuBtnStyle: React.CSSProperties = {
+    padding: '10px 14px', minHeight: 44, width: '100%',
+    background: 'var(--sidebar-bg)', border: '1px solid var(--border)', borderRadius: 6,
+    color: 'var(--text)', cursor: 'pointer', fontSize: 13, textAlign: 'left',
+  };
+
   const sectionStyle: React.CSSProperties = {
     border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden', background: 'var(--surface)',
   };
@@ -427,6 +447,12 @@ export default function ContactDetailClient({
       <div style={sectionStyle}>
         <div style={{ padding: '16px 14px', display: 'flex', flexDirection: 'column', gap: 12 }}>
 
+          {/* Back link — first row on phones (hidden on desktop, which keeps the ← Back button) */}
+          <Link href={`/${orgSlug}/crm/contacts`} className="contact-back-link"
+            style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 600, textDecoration: 'none' }}>
+            ‹ Contacts
+          </Link>
+
           {/* Name row */}
           <div className="contact-header-row" style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
             {editMode ? (
@@ -454,30 +480,47 @@ export default function ContactDetailClient({
                 </>
               ) : (
                 <>
-                  <button onClick={() => setShowAddDeal(true)}
+                  <button onClick={() => setShowAddDeal(true)} className="contact-desktop-action"
                     style={actionBtnStyle({ background: '#166534', border: '1px solid #22c55e55', borderRadius: 6, color: '#4ade80', cursor: 'pointer', fontSize: 12, fontWeight: 600 })}>
                     + Pipeline
                   </button>
-                  <button onClick={() => setShowQuickTask(true)}
+                  <button onClick={() => { setMoreOpen(false); setShowQuickTask(true); }}
                     style={actionBtnStyle({ background: 'var(--sidebar-bg)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--muted)', cursor: 'pointer', fontSize: 12 })}>
                     + Task
                   </button>
-                  <button onClick={() => { setEditMode(true); setEditFields({ first_name: contactData.first_name ?? '', last_name: contactData.last_name ?? '', phone: contactData.phone ?? '', email: contactData.email ?? '' }); }}
+                  <button onClick={startEdit} className="contact-desktop-action"
                     style={actionBtnStyle({ background: 'none', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--muted)', cursor: 'pointer', fontSize: 12 })}>
                     ✏️ Edit
                   </button>
-                  <button onClick={() => setShowDeleteConfirm(true)}
+                  <button onClick={() => setShowDeleteConfirm(true)} className="contact-desktop-action"
                     style={actionBtnStyle({ background: 'none', border: '1px solid #ef444455', borderRadius: 6, color: '#ef4444', cursor: 'pointer', fontSize: 12 })}>
                     🗑️ Delete
                   </button>
-                  <button onClick={() => router.push(`/${orgSlug}/crm/contacts`)}
+                  <button onClick={() => router.push(`/${orgSlug}/crm/contacts`)} className="contact-desktop-action"
                     style={actionBtnStyle({ background: 'none', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--muted)', cursor: 'pointer', fontSize: 12 })}>
                     ← Back
+                  </button>
+                  <button type="button" className="contact-more-toggle" onClick={() => setMoreOpen(v => !v)}
+                    aria-label="More actions" aria-expanded={moreOpen}
+                    style={{ padding: '8px 12px', background: 'var(--sidebar-bg)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--muted)', cursor: 'pointer', fontSize: 16, lineHeight: 1 }}>
+                    ⋯
                   </button>
                 </>
               )}
             </div>
           </div>
+
+          {/* ⋯ menu (phones only): the header actions that moved out of the button row */}
+          {moreOpen && !editMode && (
+            <div className="contact-more-menu">
+              <button onClick={() => { setMoreOpen(false); startEdit(); }}
+                style={moreMenuBtnStyle}>✏️ Edit</button>
+              <button onClick={() => { setMoreOpen(false); setShowAddDeal(true); }}
+                style={moreMenuBtnStyle}>+ Pipeline</button>
+              <button onClick={() => { setMoreOpen(false); setShowDeleteConfirm(true); }}
+                style={{ ...moreMenuBtnStyle, color: '#ef4444', borderColor: '#ef444455' }}>🗑️ Delete</button>
+            </div>
+          )}
 
           {/* Phone / email — editable or display */}
           {editMode ? (
@@ -510,13 +553,13 @@ export default function ContactDetailClient({
               <select value={leadSource} onChange={e => saveLeadSource(e.target.value)} autoFocus onBlur={() => setEditLeadSource(false)}
                 style={{ fontSize: 12, background: 'var(--sidebar-bg)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)', padding: '2px 6px', cursor: 'pointer' }}>
                 <option value="">— None —</option>
-                {LEAD_SOURCES.map(s => <option key={s} value={s}>{s.replace(/_/g,' ')}</option>)}
+                {LEAD_SOURCES.map(s => <option key={s} value={s}>{LEAD_LABELS.lead_source[s] ?? s.replace(/_/g,' ')}</option>)}
               </select>
             ) : (
               <span onClick={() => setEditLeadSource(true)}
                 style={{ fontSize: 11, color: '#60a5fa', fontWeight: 600, background: 'rgba(96,165,250,0.12)', border: '1px solid rgba(96,165,250,0.3)', borderRadius: 4, padding: '2px 7px', cursor: 'pointer' }}
                 title="Click to edit lead source">
-                {leadSource ? leadSource.replace(/_/g, ' ') : '+ lead source'}
+                {leadSource ? labelFor('lead_source', leadSource) : '+ lead source'}
               </span>
             )}
           </div>
@@ -572,6 +615,9 @@ export default function ContactDetailClient({
           </div>
         </div>
       </div>
+
+      {/* ── Buying signals: tier, form answers, latest Sales Brain run ── */}
+      <BuyingSignalsCard contact={contactData} salesBrainRun={salesBrainRun} />
 
       {/* ── Enrichment ── */}
       <div style={sectionStyle}>

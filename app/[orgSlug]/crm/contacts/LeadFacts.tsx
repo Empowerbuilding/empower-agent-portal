@@ -1,0 +1,116 @@
+'use client';
+
+import {
+  BUYING_SIGNAL_TOTAL,
+  NOT_RATED_LABEL,
+  getTierInfo,
+  labelFor,
+  readSalesBrainOutput,
+  type LeadFactKind,
+  type SalesBrainRun,
+  type SignalFacts,
+  type Tier,
+} from '@/lib/leadSignals';
+
+// Shared by the Contacts list and the contact page: the buying-signal tier badge,
+// fact chips and the facts card. Styles match the existing lead score badge.
+
+const TIER_STYLES: Record<Tier | 'unrated', { bg: string; color: string }> = {
+  ready: { bg: '#dcfce7', color: '#15803d' },
+  strong: { bg: '#ede9fe', color: '#7c3aed' },
+  early: { bg: '#f3f4f6', color: '#6b7280' },
+  unrated: { bg: '#f3f4f6', color: '#9ca3af' },
+};
+
+/** "Ready", "Strong", "Early" or "Not rated yet" — sits beside the lead score badge. */
+export function TierBadge({ tier, label }: { tier: Tier; label: string }) {
+  const s = TIER_STYLES[label === NOT_RATED_LABEL ? 'unrated' : tier];
+  return (
+    <span style={{ padding: '2px 7px', borderRadius: 4, fontSize: 11, fontWeight: 600, background: s.bg, color: s.color }}>
+      {label}
+    </span>
+  );
+}
+
+export function ContactTierBadge({ contact }: { contact: SignalFacts }) {
+  const { tier, label } = getTierInfo(contact);
+  return <TierBadge tier={tier} label={label} />;
+}
+
+/** A short chip for one stored fact ("Owns land"), optionally named ("Land: Owns land"). */
+export function FactChip({ label, value }: { label?: string; value: string | null }) {
+  const missing = value == null;
+  return (
+    <span
+      style={{
+        padding: '3px 9px', borderRadius: 4, fontSize: 11, fontWeight: 500,
+        background: 'var(--sidebar-bg)', border: '1px solid var(--border)',
+        color: missing ? 'var(--muted)' : 'var(--text)', fontStyle: missing ? 'italic' : 'normal',
+      }}
+    >
+      {label && <span style={{ color: 'var(--muted)', marginRight: 4 }}>{label}:</span>}
+      {missing ? '—' : value}
+    </span>
+  );
+}
+
+const FACT_CHIPS: { kind: LeadFactKind; label: string }[] = [
+  { kind: 'project_stage', label: 'Stage' },
+  { kind: 'land_status', label: 'Land' },
+  { kind: 'financing_status', label: 'Financing' },
+  { kind: 'budget_range', label: 'Budget' },
+  { kind: 'timeline', label: 'Timeline' },
+];
+
+const text = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+
+/**
+ * Facts card for the contact page: tier badge, "n of 4 buying signals", the five
+ * form answers as chips, and the latest Sales Brain run when one exists.
+ */
+export function BuyingSignalsCard({ contact, salesBrainRun }: { contact: SignalFacts; salesBrainRun?: SalesBrainRun | null }) {
+  const { tier, label, signals } = getTierInfo(contact);
+  const brain = salesBrainRun ? readSalesBrainOutput(salesBrainRun.output) : null;
+
+  return (
+    <div style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden', background: 'var(--surface)' }}>
+      <div style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <TierBadge tier={tier} label={label} />
+          <span style={{ fontSize: 13, color: 'var(--text)' }}>
+            <strong>{signals.length}</strong> of {BUYING_SIGNAL_TOTAL} buying signals
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {FACT_CHIPS.map(f => (
+            <FactChip key={f.kind} label={f.label} value={labelFor(f.kind, contact[f.kind]) || null} />
+          ))}
+        </div>
+
+        {brain && (
+          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12, color: 'var(--muted)' }}>
+              <span>Sales Brain grade</span>
+              <span style={{ padding: '2px 9px', borderRadius: 5, fontSize: 12, fontWeight: 700, background: 'var(--sidebar-bg)', border: '1px solid var(--border)', color: 'var(--text)' }}>
+                {text(salesBrainRun?.grade) ?? '—'}
+              </span>
+              {text(salesBrainRun?.source) && <span>from {String(salesBrainRun?.source).replace(/_/g, ' ')}</span>}
+              {salesBrainRun?.created_at && (
+                <span>{new Date(salesBrainRun.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
+              )}
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--text)', lineHeight: 1.5 }}>
+              <span style={{ color: 'var(--muted)', fontWeight: 600 }}>Reason: </span>
+              {brain.reason ?? '—'}
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--text)', lineHeight: 1.5 }}>
+              <span style={{ color: 'var(--muted)', fontWeight: 600 }}>Next step: </span>
+              {brain.nextAction ?? '—'}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -2,8 +2,12 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import { getClientTypeOptions } from '@/lib/crmTypes';
+import { LEAD_LABELS, NO_ANSWER_NOTE } from '@/lib/leadSignals';
+import { loadCallList, type CallListEntry } from '@/lib/callList';
+import { ContactTierBadge, FactChip } from './LeadFacts';
 
 interface Contact {
   id: string;
@@ -20,6 +24,11 @@ interface Contact {
   client_type: string | null;
   owner_id: string | null;
   created_at: string;
+  project_stage?: string | null;
+  land_status?: string | null;
+  financing_status?: string | null;
+  budget_range?: string | null;
+  timeline?: string | null;
   companies?: { name: string } | null;
 }
 
@@ -85,6 +94,17 @@ function LifecyclePill({ stage }: { stage: string | null }) {
 
 const PAGE_SIZE = 50;
 
+/** Columns every list query reads (the server query in page.tsx selects the same ones). */
+const CONTACT_COLUMNS = 'id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at, project_stage, land_status, financing_status, budget_range, timeline, companies(name)';
+
+/** Rows shown at once when the Call list preset is on */
+const CALL_LIST_LIMIT = 25;
+
+// Lead sources without a friendly label keep the plain text the list already showed
+const leadSourceText = (source: string): string => LEAD_LABELS.lead_source[source] ?? source.replace(/_/g, ' ');
+
+const fullName = (c: { first_name: string; last_name: string }): string => `${c.first_name} ${c.last_name}`.trim();
+
 function OwnerBadge({ ownerId, ownerMap }: { ownerId: string | null; ownerMap: Record<string, string> }) {
   if (!ownerId) return null;
   const name = ownerMap[ownerId];
@@ -115,6 +135,16 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
   const [creating, setCreating] = useState(false);
   const [newContact, setNewContact] = useState({ first_name: '', last_name: '', phone: '', email: '' });
 
+  // ── Call list preset ──
+  const [callListOn, setCallListOn] = useState(false);
+  const [callList, setCallList] = useState<CallListEntry[] | null>(null); // null = still loading
+  const [callListError, setCallListError] = useState<string | null>(null);
+  const [callListBusyId, setCallListBusyId] = useState<string | null>(null);
+  const [callListActionError, setCallListActionError] = useState<string | null>(null);
+  const [confirmNotInterested, setConfirmNotInterested] = useState<CallListEntry | null>(null);
+  // Counts loads so a response that arrives after the preset was switched off is dropped
+  const callListRunRef = useRef(0);
+
   // Server results state — null = use initialContacts
   const [serverResults, setServerResults] = useState<Contact[] | null>(null);
   const [searching, setSearching] = useState(false);
@@ -140,7 +170,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
     debounceRef.current = setTimeout(async () => {
       let query = crm
         .from('contacts')
-        .select('id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at, companies(name)')
+        .select(CONTACT_COLUMNS)
         .order('created_at', { ascending: false })
         .limit(1000);
 
@@ -170,7 +200,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
     setLoadingMore(true);
     const { data } = await crm
       .from('contacts')
-      .select('id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at, companies(name)')
+      .select(CONTACT_COLUMNS)
       .order('created_at', { ascending: false })
       .range(allContacts.length, allContacts.length + 499);
     const normalized = (data ?? []).map((c: any) => ({
@@ -210,6 +240,89 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
   }
   const sIcon = (f: string) => sortField === f ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ' ↕';
 
+  // ── Call list: Strong and Ready leads with no meeting on record that no rep has worked in 5 days ──
+  // Reads fresh every time the preset is switched on.
+  function showCallList() {
+    setCallListOn(true);
+    setCallList(null);
+    setCallListError(null);
+    setCallListActionError(null);
+    const run = ++callListRunRef.current;
+    loadCallList(crmUrl, crmKey).then(
+      rows => { if (run === callListRunRef.current) setCallList(rows); },
+      err => {
+        if (run !== callListRunRef.current) return;
+        setCallListError(err instanceof Error ? err.message : String(err));
+        setCallList([]);
+      },
+    );
+  }
+
+  function hideCallList() {
+    callListRunRef.current++; // a load still in flight is no longer wanted
+    setCallListOn(false);
+  }
+
+  function dropFromCallList(id: string) {
+    setCallList(prev => (prev ? prev.filter(e => e.id !== id) : prev));
+  }
+
+  // Writes a `notes` table row with the content the call-list rule looks for, so the lead
+  // leaves the list until the note is 5 days old. The contact page lists these rows under Notes.
+  async function markNoAnswer(entry: CallListEntry) {
+    if (callListBusyId) return;
+    setCallListBusyId(entry.id);
+    setCallListActionError(null);
+    const { error } = await crm.from('notes').insert({ contact_id: entry.id, content: NO_ANSWER_NOTE });
+    setCallListBusyId(null);
+    if (error) {
+      setCallListActionError(`Couldn't record "no answer" for ${fullName(entry)}: ${error.message}`);
+      return;
+    }
+    dropFromCallList(entry.id);
+  }
+
+  // Same update the contact page's Lifecycle dropdown makes
+  async function markNotInterested(entry: CallListEntry) {
+    if (callListBusyId) return;
+    setConfirmNotInterested(null);
+    setCallListBusyId(entry.id);
+    setCallListActionError(null);
+    const { error } = await crm.from('contacts').update({ lifecycle_stage: 'dead' }).eq('id', entry.id);
+    setCallListBusyId(null);
+    if (error) {
+      setCallListActionError(`Couldn't mark ${fullName(entry)} as not interested: ${error.message}`);
+      return;
+    }
+    dropFromCallList(entry.id);
+    // Keep the full list in step with the new stage
+    const asDead = (c: Contact) => (c.id === entry.id ? { ...c, lifecycle_stage: 'dead' } : c);
+    setAllContacts(prev => prev.map(asDead));
+    setServerResults(prev => (prev ? prev.map(asDead) : prev));
+  }
+
+  const stopRowClick = (e: React.MouseEvent) => e.stopPropagation();
+  const openContact = (id: string) => router.push(`/${orgSlug}/crm/contacts/${id}`);
+  // Row styles shared by the full list and the call list
+  const rowStyle: React.CSSProperties = {
+    display: 'flex', flexDirection: 'column',
+    padding: '12px 14px', background: 'var(--surface)',
+    border: '1px solid var(--border)', borderRadius: 8,
+    cursor: 'pointer', gap: 6,
+  };
+  const nameLinkStyle: React.CSSProperties = { fontWeight: 600, fontSize: 14, color: 'var(--text)', textDecoration: 'none' };
+
+  const callActionStyle: React.CSSProperties = {
+    padding: '6px 10px', display: 'inline-flex', alignItems: 'center', gap: 4,
+    background: 'var(--sidebar-bg)', border: '1px solid var(--border)', borderRadius: 6,
+    color: 'var(--text)', cursor: 'pointer', fontSize: 12, fontWeight: 600,
+    textDecoration: 'none', whiteSpace: 'nowrap',
+  };
+  const callListEmptyStyle: React.CSSProperties = {
+    padding: 32, textAlign: 'center', color: 'var(--muted)', fontSize: 14,
+    border: '1px solid var(--border)', borderRadius: 8,
+  };
+
   const base = serverResults ?? allContacts;
 
   // Client-side filters
@@ -237,6 +350,15 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
 
   const paginated = sorted.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const totalPages = Math.ceil(sorted.length / PAGE_SIZE);
+
+  // Call list rows: the search box narrows the list by name, phone or email; at most CALL_LIST_LIMIT show
+  const callListQuery = search.trim().toLowerCase();
+  const callListRows = (callList ?? [])
+    .filter(e => !callListQuery || [e.first_name, e.last_name, e.email, e.phone].filter(Boolean).join(' ').toLowerCase().includes(callListQuery))
+    .slice(0, CALL_LIST_LIMIT);
+  const callListShowing = callListQuery
+    ? `Showing ${callListRows.length} of ${(callList ?? []).length} for "${search.trim()}"`
+    : `Showing ${Math.min(callListRows.length, CALL_LIST_LIMIT)} of ${(callList ?? []).length}`;
 
   const activeFilterCount = [lifecycleFilter, scoreFilter, ownerFilter, sourceFilter, clientTypeFilter, sortField].filter(Boolean).length;
 
@@ -299,8 +421,16 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
           </button>
         </div>
 
-        {/* Active filter chips — shown when filters are set */}
-        {activeFilterCount > 0 && (
+        {/* Presets: the full list, or the call list */}
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button style={pillBtn(!callListOn)} onClick={hideCallList}>All contacts</button>
+          <button style={pillBtn(callListOn)} onClick={showCallList} aria-pressed={callListOn}>
+            ☎ Call list
+          </button>
+        </div>
+
+        {/* Active filter chips — shown when filters are set (they narrow the full list, not the call list) */}
+        {activeFilterCount > 0 && !callListOn && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             {lifecycleFilter && (
               <button onClick={() => { setLifecycleFilter(''); setPage(0); }}
@@ -334,11 +464,13 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
         )}
 
         {/* Count */}
-        <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-          {search
-            ? `${sorted.length} result${sorted.length !== 1 ? 's' : ''} for "${search}"`
-            : `Showing ${allContacts.length.toLocaleString()} of ${totalCount.toLocaleString()} contacts`}
-        </div>
+        {!callListOn && (
+          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+            {search
+              ? `${sorted.length} result${sorted.length !== 1 ? 's' : ''} for "${search}"`
+              : `Showing ${allContacts.length.toLocaleString()} of ${totalCount.toLocaleString()} contacts`}
+          </div>
+        )}
       </div>{/* end sticky header */}
 
       {/* Filter Drawer */}
@@ -427,7 +559,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
                   <button style={pillBtn(!sourceFilter)} onClick={() => { setSourceFilter(''); setPage(0); }}>All</button>
                   {uniqueSources.map(s => (
                     <button key={s} style={pillBtn(sourceFilter === s)} onClick={() => { setSourceFilter(sourceFilter === s ? '' : s); setPage(0); }}>
-                      {s.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())}
+                      {leadSourceText(s)}
                     </button>
                   ))}
                 </div>
@@ -457,6 +589,28 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
         </>
       )}
 
+      {/* Not interested — confirm before setting the lifecycle stage to dead */}
+      {confirmNotInterested && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+          onClick={() => setConfirmNotInterested(null)}>
+          <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 12, padding: 24, width: 'min(360px, calc(100vw - 32px))', display: 'flex', flexDirection: 'column', gap: 12 }}
+            onClick={e => e.stopPropagation()}>
+            <div style={{ fontWeight: 700, fontSize: 16, color: 'var(--text)' }}>Not interested</div>
+            <div style={{ fontSize: 13, color: 'var(--muted)', lineHeight: 1.5 }}>
+              Mark <strong style={{ color: 'var(--text)' }}>{fullName(confirmNotInterested)}</strong> as not interested? Their lifecycle stage will be set to Dead and they will leave the call list.
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button onClick={() => setConfirmNotInterested(null)}
+                style={{ padding: '8px 16px', background: 'none', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--muted)', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
+              <button onClick={() => markNotInterested(confirmNotInterested)} disabled={callListBusyId != null}
+                style={{ padding: '8px 16px', background: '#ef4444', border: 'none', borderRadius: 6, color: '#fff', fontWeight: 600, cursor: 'pointer', fontSize: 13, opacity: callListBusyId != null ? 0.5 : 1 }}>
+                {callListBusyId != null ? 'Saving…' : 'Not interested'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Create Contact Modal */}
       {showCreate && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
@@ -481,7 +635,87 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
       )}
 
       {/* List */}
-      {paginated.length === 0 ? (
+      {callListOn ? (
+        callList == null ? (
+          <div style={callListEmptyStyle}>Loading call list…</div>
+        ) : callListError ? (
+          <div style={{ ...callListEmptyStyle, color: '#f87171' }}>{"Couldn't load the call list: "}{callListError}</div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ fontSize: 12, color: 'var(--muted)', display: 'flex', flexDirection: 'column', gap: 2 }}>
+              {(callList ?? []).length > 0 && <span>{callListShowing}</span>}
+              <span>Strong and Ready leads with no meeting booked and no call, rep text or no-answer note in the last 5 days.</span>
+            </div>
+            {callListActionError && (
+              <div role="alert" style={{ fontSize: 12, color: '#f87171', padding: '8px 12px', background: '#ef444415', border: '1px solid #ef444433', borderRadius: 6 }}>
+                ⚠️ {callListActionError}
+              </div>
+            )}
+            {callListRows.length === 0 ? (
+              <div style={callListEmptyStyle}>
+                {callListQuery ? 'No one on the call list matches that search.' : 'Nobody to call right now.'}
+              </div>
+            ) : callListRows.map(e => {
+              const busy = callListBusyId === e.id;
+              const added = e.ageDays != null ? `${e.ageDays}d old` : '';
+              return (
+                <div key={e.id} className="contact-list-row" onClick={() => openContact(e.id)} style={{ ...rowStyle, gap: 8 }}>
+                  {/* Top row: name + lifecycle */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <Link href={`/${orgSlug}/crm/contacts/${e.id}`} onClick={stopRowClick} className="contact-row-name" style={nameLinkStyle}>
+                        {fullName(e)}
+                      </Link>
+                      <div className="contact-row-meta" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {e.phone && <span>{e.phone}</span>}
+                        {e.email && <span>{e.email}</span>}
+                        {added && <span>{added}</span>}
+                        {e.lead_source && (
+                          <span style={{ color: '#60a5fa', fontSize: 11, fontWeight: 600, background: 'rgba(96,165,250,0.12)', border: '1px solid rgba(96,165,250,0.3)', borderRadius: 4, padding: '1px 6px', letterSpacing: '0.02em' }}>
+                            {leadSourceText(e.lead_source)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <LifecyclePill stage={e.lifecycle_stage} />
+                  </div>
+                  {/* Badge row */}
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <LeadScoreBadge score={e.lead_score} />
+                    <ContactTierBadge contact={e} />
+                    <WhaleBadge tier={e.whale_tier} score={e.whale_score} />
+                    <OwnerBadge ownerId={e.owner_id} ownerMap={ownerMap} />
+                  </div>
+                  {/* The facts that earned the tier */}
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {e.signals.map(sig => <FactChip key={sig.key} value={sig.label} />)}
+                  </div>
+                  {/* Actions */}
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {e.phone && (
+                      <a href={`tel:${e.phone}`} className="call-list-action" style={callActionStyle} onClick={stopRowClick}>📞 Call</a>
+                    )}
+                    {e.phone && (
+                      <a href={`sms:${e.phone}`} className="call-list-action" style={callActionStyle} onClick={stopRowClick}>💬 Text</a>
+                    )}
+                    <button className="call-list-action" style={callActionStyle} onClick={e2 => { e2.stopPropagation(); openContact(e.id); }}>
+                      Open
+                    </button>
+                    <button className="call-list-action" style={{ ...callActionStyle, opacity: callListBusyId != null ? 0.5 : 1 }} disabled={callListBusyId != null}
+                      onClick={e2 => { e2.stopPropagation(); markNoAnswer(e); }}>
+                      {busy ? 'Saving…' : 'No answer'}
+                    </button>
+                    <button className="call-list-action" style={{ ...callActionStyle, color: '#f87171', borderColor: '#ef444455', opacity: callListBusyId != null ? 0.5 : 1 }} disabled={callListBusyId != null}
+                      onClick={e2 => { e2.stopPropagation(); setConfirmNotInterested(e); }}>
+                      Not interested
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
+      ) : paginated.length === 0 ? (
         <div style={{ padding: 32, textAlign: 'center', color: 'var(--muted)', fontSize: 14, border: '1px solid var(--border)', borderRadius: 8 }}>
           {searching ? 'Searching…' : 'No contacts found.'}
         </div>
@@ -490,29 +724,25 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
           {paginated.map(c => (
             <div
               key={c.id}
-              onClick={() => router.push(`/${orgSlug}/crm/contacts/${c.id}`)}
-              style={{
-                display: 'flex', flexDirection: 'column',
-                padding: '12px 14px', background: 'var(--surface)',
-                border: '1px solid var(--border)', borderRadius: 8,
-                cursor: 'pointer', gap: 6,
-              }}
+              className="contact-list-row"
+              onClick={() => openContact(c.id)}
+              style={rowStyle}
               onMouseEnter={e => (e.currentTarget.style.background = 'rgba(255,255,255,0.04)')}
               onMouseLeave={e => (e.currentTarget.style.background = 'var(--surface)')}
             >
               {/* Top row: name + lifecycle */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: 14, color: 'var(--text)' }}>
+                  <Link href={`/${orgSlug}/crm/contacts/${c.id}`} onClick={stopRowClick} className="contact-row-name" style={nameLinkStyle}>
                     {c.first_name} {c.last_name}
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  </Link>
+                  <div className="contact-row-meta" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     {c.phone && <span>{c.phone}</span>}
                     {c.email && <span>{c.email}</span>}
                     {c.companies?.name && <span style={{ color: 'var(--accent)', opacity: 0.8 }}>{c.companies.name}</span>}
                     {c.lead_source && (
                       <span style={{ color: '#60a5fa', fontSize: 11, fontWeight: 600, background: 'rgba(96,165,250,0.12)', border: '1px solid rgba(96,165,250,0.3)', borderRadius: 4, padding: '1px 6px', letterSpacing: '0.02em' }}>
-                        {c.lead_source.replace(/_/g, ' ')}
+                        {leadSourceText(c.lead_source)}
                       </span>
                     )}
                   </div>
@@ -522,6 +752,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
               {/* Badge row: spreads horizontally */}
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <LeadScoreBadge score={c.lead_score} />
+                <ContactTierBadge contact={c} />
                 <WhaleBadge tier={c.whale_tier} score={c.whale_score} />
                 <OwnerBadge ownerId={c.owner_id} ownerMap={ownerMap} />
               </div>
@@ -531,7 +762,7 @@ export default function ContactsClient({ contacts: initialContacts, totalCount, 
       )}
 
       {/* Pagination */}
-      {totalPages > 1 && (
+      {!callListOn && totalPages > 1 && (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>{page + 1} / {totalPages}</span>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

@@ -1,0 +1,317 @@
+// Buying-signal tier, call-list rule and friendly labels for CRM contact facts.
+//
+// Pure functions only — no Supabase client, no React — so the Contacts list, the
+// contact page and plain Node scripts all share one definition.
+
+/** Columns on `contacts` that hold a lead's self-described facts. */
+export type LeadFactKind =
+  | 'project_stage'
+  | 'land_status'
+  | 'financing_status'
+  | 'budget_range'
+  | 'timeline'
+  | 'lead_source';
+
+/**
+ * One friendly label per stored value. Each group covers both vocabularies in the
+ * data: the words the website forms write and the words Sales Brain writes.
+ * Values that are not listed here are shown as stored.
+ */
+export const LEAD_LABELS: Record<LeadFactKind, Record<string, string>> = {
+  project_stage: {
+    gathering_ideas: 'Gathering ideas',
+    concept_budget: 'Needs concept and budget',
+    ready_for_bid: 'Ready to bid',
+  },
+  land_status: {
+    owned: 'Owns land',
+    under_contract: 'Land under contract',
+    looking: 'Looking for land',
+    shopping: 'Looking for land',
+    none: 'No land',
+  },
+  financing_status: {
+    cash: 'Cash',
+    approved: 'Loan approved',
+    pre_approved: 'Loan approved',
+    needs_help: 'Needs a lender',
+    needs_lender: 'Needs a lender',
+  },
+  budget_range: {
+    under_150k: 'Under $300k',
+    '<300k': 'Under $300k',
+    '150_300k': '$150k to $300k',
+    '300_600k': '$300k to $600k',
+    '300k-500k': '$300k to $600k',
+    '600k_1m': '$600k to $1M',
+    '500k-700k': '$600k to $1M',
+    '700k-1m': '$600k to $1M',
+    '1m_3m': '$1M+',
+    '1m+': '$1M+',
+    '3m_plus': '$3M+',
+    unsure: 'Unsure',
+  },
+  timeline: {
+    '0_3mo': '0 to 3 months',
+    asap: '0 to 3 months',
+    '1-3mo': '0 to 3 months',
+    '3_12mo': '3 to 12 months',
+    '3-6mo': '3 to 12 months',
+    '6-12mo': '3 to 12 months',
+    '12mo+': '12+ months',
+    exploring: 'Just exploring',
+  },
+  lead_source: {
+    cost_calc: 'Website calculator',
+    shopify_cost_calc: 'Store calculator',
+    facebook_lead_ad: 'Facebook ad',
+    calendar_booking: 'Calendar booking',
+    floor_plan_archive: 'Plan browsing',
+    barnhaus_contact: 'Website contact form',
+    barnhaus_store_contact: 'Store contact form',
+    style_swap: 'Style Swap',
+    shopify_order: 'Store order',
+    shopify_store_modification: 'Store modification request',
+    guide_download: 'Guide download',
+    direct_phone_call: 'Phone call',
+    hallie_store_call: 'Hallie call (store line)',
+    hallie_uncaptured_call: 'Hallie call (uncaptured)',
+    email_inbound: 'Email',
+    referral: 'Referral',
+    direct_outreach: 'Outreach list',
+    other: 'Other',
+  },
+};
+
+/** Friendly label for a stored value. Unknown values fall back to the raw value. */
+export function labelFor(kind: LeadFactKind, value: string | null | undefined): string {
+  if (value == null) return '';
+  const map = LEAD_LABELS[kind];
+  return Object.prototype.hasOwnProperty.call(map, value) ? map[value] : value;
+}
+
+// ── Buying-signal tier ────────────────────────────────────────────────────────
+
+/** The contact columns the tier and the facts card read. */
+export interface SignalFacts {
+  project_stage?: string | null;
+  land_status?: string | null;
+  financing_status?: string | null;
+  lead_source?: string | null;
+  budget_range?: string | null;
+  timeline?: string | null;
+}
+
+export type SignalKey = 'stage' | 'land' | 'financing' | 'purchase';
+
+export interface BuyingSignal {
+  key: SignalKey;
+  /** Chip text for the fact that earned the signal */
+  label: string;
+}
+
+export type Tier = 'ready' | 'strong' | 'early';
+
+export const TIER_LABELS: Record<Tier, string> = {
+  ready: 'Ready',
+  strong: 'Strong',
+  early: 'Early',
+};
+
+/** How many buying signals a contact can have (stage, land, financing, purchase). */
+export const BUYING_SIGNAL_TOTAL = 4;
+
+/** Higher rank sorts first. */
+export const TIER_RANK: Record<Tier, number> = {
+  ready: 3,
+  strong: 2,
+  early: 1,
+};
+
+/** Shown instead of "Early" when the lead has answered none of the questions. */
+export const NOT_RATED_LABEL = 'Not rated yet';
+
+const SIGNAL_MIN_FOR: Record<Tier, number> = { ready: 3, strong: 2, early: 0 };
+
+const isFilled = (value: string | null | undefined): value is string =>
+  typeof value === 'string' && value.trim() !== '';
+
+const STAGE_SIGNALS = ['concept_budget', 'ready_for_bid'];
+const LAND_SIGNALS = ['owned', 'under_contract'];
+const FINANCING_SIGNALS = ['cash', 'approved', 'pre_approved'];
+const PURCHASE_SOURCE = 'shopify_order';
+
+/** The buying signals this contact has, each with the chip text that shows it. */
+export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
+  const signals: BuyingSignal[] = [];
+  if (c.project_stage != null && STAGE_SIGNALS.includes(c.project_stage)) {
+    signals.push({ key: 'stage', label: labelFor('project_stage', c.project_stage) });
+  }
+  if (c.land_status != null && LAND_SIGNALS.includes(c.land_status)) {
+    signals.push({ key: 'land', label: labelFor('land_status', c.land_status) });
+  }
+  if (c.financing_status != null && FINANCING_SIGNALS.includes(c.financing_status)) {
+    signals.push({ key: 'financing', label: labelFor('financing_status', c.financing_status) });
+  }
+  if (c.lead_source === PURCHASE_SOURCE) {
+    signals.push({ key: 'purchase', label: labelFor('lead_source', PURCHASE_SOURCE) });
+  }
+  return signals;
+}
+
+/** 3 or more signals = Ready, 2 = Strong, 0 or 1 = Early. */
+export function getTier(c: SignalFacts): Tier {
+  const count = getBuyingSignals(c).length;
+  if (count >= SIGNAL_MIN_FOR.ready) return 'ready';
+  if (count >= SIGNAL_MIN_FOR.strong) return 'strong';
+  return 'early';
+}
+
+/** True when at least one of the five qualification questions has an answer. */
+export function hasAnsweredQuestions(c: SignalFacts): boolean {
+  return [c.project_stage, c.land_status, c.financing_status, c.budget_range, c.timeline].some(isFilled);
+}
+
+export interface TierInfo {
+  tier: Tier;
+  /** "Ready", "Strong", "Early" or "Not rated yet" */
+  label: string;
+  signals: BuyingSignal[];
+}
+
+export function getTierInfo(c: SignalFacts): TierInfo {
+  const signals = getBuyingSignals(c);
+  const tier = getTier(c);
+  const label = tier === 'early' && !hasAnsweredQuestions(c) ? NOT_RATED_LABEL : TIER_LABELS[tier];
+  return { tier, label, signals };
+}
+
+/** Ready first, then Strong; newest first inside each tier. */
+export function compareCallListOrder(
+  a: { tier: Tier; created_at: string },
+  b: { tier: Tier; created_at: string },
+): number {
+  return TIER_RANK[b.tier] - TIER_RANK[a.tier] || b.created_at.localeCompare(a.created_at);
+}
+
+// ── Call list ─────────────────────────────────────────────────────────────────
+
+/** A lead counts as worked for this many days after a rep call, rep text or no-answer note. */
+export const CALL_LIST_WINDOW_DAYS = 5;
+
+/**
+ * Exact content of the note written when a rep calls and nobody answers. A contact
+ * with a `notes` row newer than the window whose content starts with this text is
+ * left off the list, and comes back once the note is older than the window.
+ */
+export const NO_ANSWER_NOTE = 'Call list: called, no answer';
+
+export interface ContactReachFacts {
+  last_contact_type?: string | null;
+  last_contacted_at?: string | null;
+  last_sms_rep?: string | null;
+}
+
+function toTime(value: string | null | undefined): number | null {
+  if (!isFilled(value)) return null;
+  const time = new Date(value).getTime();
+  return Number.isNaN(time) ? null : time;
+}
+
+/** A rep (not the auto-responder) texted this contact on or after `sinceMs`. */
+export function repTextedSince(c: ContactReachFacts, sinceMs: number): boolean {
+  if (c.last_contact_type !== 'sms_sent' || c.last_sms_rep === 'auto') return false;
+  const time = toTime(c.last_contacted_at);
+  return time != null && time >= sinceMs;
+}
+
+export function isNoAnswerNote(content: string | null | undefined): boolean {
+  return typeof content === 'string' && content.startsWith(NO_ANSWER_NOTE);
+}
+
+/** `scheduled_meetings` rows → ids that have a meeting whose status is other than `cancelled` */
+export function contactIdsWithMeeting(
+  rows: ReadonlyArray<{ contact_id: string | null; status?: string | null }>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (row.contact_id && row.status !== 'cancelled') ids.add(row.contact_id);
+  }
+  return ids;
+}
+
+/** `notes` rows → ids with a note whose content starts with NO_ANSWER_NOTE */
+export function contactIdsWithNoAnswerNote(
+  rows: ReadonlyArray<{ contact_id: string | null; content?: string | null }>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (row.contact_id && isNoAnswerNote(row.content)) ids.add(row.contact_id);
+  }
+  return ids;
+}
+
+export function contactIdsIn(rows: ReadonlyArray<{ contact_id: string | null }>): Set<string> {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (row.contact_id) ids.add(row.contact_id);
+  }
+  return ids;
+}
+
+export interface CallListLookups {
+  /** a `scheduled_meetings` row with a status other than `cancelled` */
+  hasMeeting: boolean;
+  /** a `call` activity inside the window */
+  calledInWindow: boolean;
+  /** a `notes` row inside the window whose content starts with NO_ANSWER_NOTE */
+  noAnswerInWindow: boolean;
+}
+
+/**
+ * The call-list rule: Strong or Ready, no meeting on record, not worked in the
+ * last CALL_LIST_WINDOW_DAYS (rep call, no-answer note, rep text), and not dead.
+ */
+export function isOnCallList(
+  c: SignalFacts & ContactReachFacts & { lifecycle_stage?: string | null },
+  lookups: CallListLookups,
+  sinceMs: number,
+): boolean {
+  if (getTier(c) === 'early') return false;
+  if (c.lifecycle_stage === 'dead') return false;
+  if (lookups.hasMeeting) return false;
+  if (lookups.calledInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
+  return true;
+}
+
+// ── Sales Brain ───────────────────────────────────────────────────────────────
+
+/** Latest `salesbrain_runs` row, as the contact page fetches it. */
+export interface SalesBrainRun {
+  grade?: string | null;
+  source?: string | null;
+  created_at?: string | null;
+  /** jsonb; holds `grade_reason` and `next_best_action` */
+  output?: unknown;
+}
+
+export interface SalesBrainSummary {
+  reason: string | null;
+  nextAction: string | null;
+}
+
+/** Reads `grade_reason` and `next_best_action` out of a run's jsonb `output`. */
+export function readSalesBrainOutput(output: unknown): SalesBrainSummary {
+  let value = output;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return { reason: null, nextAction: null };
+    }
+  }
+  if (value == null || typeof value !== 'object') return { reason: null, nextAction: null };
+  const record = value as Record<string, unknown>;
+  const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
+  return { reason: text(record.grade_reason), nextAction: text(record.next_best_action) };
+}

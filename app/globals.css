@@ -742,7 +742,14 @@ html, body {
   }
 }
 
-/* ── Contact detail header — stack name + buttons on mobile ── */
+/* ── Contact detail header — stack name + buttons on mobile ──
+   Desktop is unchanged. At phone width the header shows a "‹ Contacts" link as its
+   first row and two buttons (+ Task, ⋯). Edit, + Pipeline and Delete move into the
+   ⋯ menu; the ← Back button is replaced by the link. */
+.contact-back-link,
+.contact-more-toggle,
+.contact-more-menu { display: none; }
+
 @media (max-width: 640px) {
   .contact-header-row {
     flex-direction: column !important;
@@ -752,5 +759,29 @@ html, body {
     justify-content: flex-start !important;
     flex-wrap: wrap;
   }
+
+  /* "‹ Contacts" — first row of the header, 44px tap target */
+  .contact-back-link {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  .contact-more-toggle {
+    display: inline-flex;
+    align-items: center;
+  }
+  /* Inline styles give these buttons display: inline-flex, so !important is needed here */
+  .contact-desktop-action { display: none !important; }
+  .contact-more-menu { display: flex; flex-direction: column; gap: 6px; }
+  .contact-header-row button,
+  .contact-more-menu button { min-height: 44px !important; }
+}
+
+/* ── Contacts list rows — tappable at phone width (44px targets, names wrap) ── */
+@media (max-width: 640px) {
+  .contact-list-row { min-height: 44px; }
+  .contact-row-name,
+  .contact-row-meta { overflow-wrap: anywhere; }
+  .call-list-action { min-height: 44px; }
 }
 

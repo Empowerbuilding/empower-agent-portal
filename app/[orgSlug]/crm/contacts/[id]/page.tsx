@@ -47,6 +47,7 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
     notesRes,
     allDealsRes,
     transcriptsRes,
+    salesBrainRes,
   ] = await Promise.all([
     crm.from('activities').select('*').eq('contact_id', id).order('created_at', { ascending: false }).limit(50),
     crm.from('tasks').select('*').eq('contact_id', id).eq('completed', false).order('due_date', { ascending: true }),
@@ -62,6 +63,8 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
     crm.from('deals').select('id, title').eq('contact_id', id).order('created_at', { ascending: false }),
     // Call transcripts (rep calls + Hallie voice AI)
     crm.from('call_transcripts').select('id, rep, lead_name, duration_str, recording_url, full_text, storage_url, total_words, created_at').eq('contact_id', id).order('created_at', { ascending: false }).limit(20),
+    // Latest Sales Brain run (letter grade, reason, suggested next step) for the facts card
+    crm.from('salesbrain_runs').select('grade, source, created_at, output').eq('contact_id', id).order('created_at', { ascending: false }).limit(1),
   ]);
 
   const allDeals = dealsRaw.data ?? [];
@@ -85,6 +88,7 @@ export default async function ContactDetailPage({ params }: { params: Promise<{ 
       allDeals={allDeals}
       meetings={(meetingsRes as any).data ?? []}
       transcripts={(transcriptsRes as any).data ?? []}
+      salesBrainRun={salesBrainRes.data?.[0] ?? null}
       users={usersRes.data ?? []}
       ownerMap={ownerMap}
       orgSlug={orgSlug}
