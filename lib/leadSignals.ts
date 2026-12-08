@@ -136,6 +136,9 @@ export const TIER_LABELS: Record<Tier, string> = {
   early: 'Early',
 };
 
+/** How many buying signals a contact can have (stage, land, financing, purchase, Design Concierge). */
+export const BUYING_SIGNAL_TOTAL = 5;
+
 /** Higher rank sorts first. */
 export const TIER_RANK: Record<Tier, number> = {
   ready: 3,
@@ -155,18 +158,6 @@ const STAGE_SIGNALS = ['concept_budget', 'ready_for_bid'];
 const LAND_SIGNALS = ['owned', 'under_contract'];
 const FINANCING_SIGNALS = ['cash', 'approved', 'pre_approved'];
 const PURCHASE_SOURCE = 'shopify_order';
-
-/**
- * The stage signal ("needs concept and budget" or "ready to bid") counts as this
- * many buying signals. Leads whose only fact on file was "needs concept and
- * budget" booked a meeting 62% of the time, yet counted once and were filed as Early.
- */
-export const STAGE_SIGNAL_WEIGHT = 2;
-
-/** How many buying signals one signal counts as: the stage signal twice, every other signal once. */
-export function signalWeight(key: SignalKey): number {
-  return key === 'stage' ? STAGE_SIGNAL_WEIGHT : 1;
-}
 
 /** The buying signals this contact has, each with the chip text that shows it. */
 export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
@@ -189,17 +180,9 @@ export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
   return signals;
 }
 
-/**
- * Points toward the tier: the contact's buying signals, each counted by
- * `signalWeight` (the stage signal counts twice).
- */
-export function buyingSignalPoints(c: SignalFacts): number {
-  return getBuyingSignals(c).reduce((points, signal) => points + signalWeight(signal.key), 0);
-}
-
-/** 3 or more points = Ready, 2 = Strong, 0 or 1 = Early. The stage signal counts as 2 points. */
+/** 3 or more signals = Ready, 2 = Strong, 0 or 1 = Early. */
 export function getTier(c: SignalFacts): Tier {
-  const count = buyingSignalPoints(c);
+  const count = getBuyingSignals(c).length;
   if (count >= SIGNAL_MIN_FOR.ready) return 'ready';
   if (count >= SIGNAL_MIN_FOR.strong) return 'strong';
   return 'early';

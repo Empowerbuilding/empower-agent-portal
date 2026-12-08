@@ -63,9 +63,8 @@ export interface CallListEntry extends CallListContact {
 
 /**
  * Contacts with at least one of the four column signals. Each one could reach
- * Strong or Ready (a stage on file counts twice; any other single signal needs a
- * second one, such as a finished Design Concierge), so each one gets the notes
- * lookup; the tier itself is computed in leadSignals.
+ * Strong or Ready (with a finished Design Concierge when it has only one), so
+ * each one gets the notes lookup; the tier itself is computed in leadSignals.
  */
 const CANDIDATE_FILTER =
   'project_stage.in.(concept_budget,ready_for_bid),land_status.in.(owned,under_contract),' +

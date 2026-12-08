@@ -2,12 +2,11 @@
 
 import { Fragment, useState } from 'react';
 import {
+  BUYING_SIGNAL_TOTAL,
   NOT_RATED_LABEL,
   getTierInfo,
   labelFor,
   readSalesBrainOutput,
-  signalWeight,
-  type BuyingSignal,
   type DesignConciergeFact,
   type LeadFactKind,
   type SalesBrainRun,
@@ -131,21 +130,10 @@ function StatedBudgetWords({ text }: { text: string }) {
 }
 
 /**
- * "Buying signals: …" names each signal once. The stage signal counts twice
- * toward the tier, so it is marked; a count of the chips would read too low.
- */
-function buyingSignalsText(signals: BuyingSignal[]): string {
-  const names = signals.map(signal =>
-    signalWeight(signal.key) > 1 ? `${signal.label} (counts double)` : signal.label,
-  );
-  return `Buying signals: ${names.join(', ')}`;
-}
-
-/**
- * Facts card for the contact page: tier badge, the buying signals by name, the
- * five form answers as chips (with the caller's own budget wording beside the
- * budget chip), a finished Design Concierge, and the latest graded Sales Brain
- * run when one exists.
+ * Facts card for the contact page: tier badge, "n of 5 buying signals", the five
+ * form answers as chips (with the caller's own budget wording beside the budget
+ * chip), a finished Design Concierge, and the latest graded Sales Brain run when
+ * one exists.
  */
 export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = null, showFactChips = true }: BuyingSignalsCardProps) {
   const { tier, label, signals } = getTierInfo({ ...contact, design_concierge: designConcierge != null });
@@ -158,7 +146,7 @@ export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = nu
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <TierBadge tier={tier} label={label} />
           <span style={{ fontSize: 13, color: 'var(--text)' }}>
-            {signals.length === 0 ? 'No buying signals yet' : buyingSignalsText(signals)}
+            <strong>{signals.length}</strong> of {BUYING_SIGNAL_TOTAL} buying signals
           </span>
         </div>
         {showFactChips && (
