@@ -771,6 +771,13 @@ export function isNewAndStrong(c: SignalFacts & { created_at: string }, nowMs: n
  * Returns the group the lead is shown under, or null when it is left off. A lead
  * that qualifies for both groups is shown under "Reached out to us".
  */
+/**
+ * Mitch (12/7, 11:31pm): the Call list shows only new and strong leads. Leads who
+ * reached out are still recognised (their facts are read and their reason shows on
+ * the contact page), but they are not listed until this is turned back on.
+ */
+export const CALL_LIST_SHOW_REACHED_OUT = false;
+
 export function callListGroup(
   c: CallListContactFacts & { created_at: string },
   lookups: CallListLookups,
@@ -778,7 +785,7 @@ export function callListGroup(
   nowMs: number,
 ): CallListGroup | null {
   if (!isOnCallList(c, lookups, nowMs - CALL_LIST_WINDOW_DAYS * DAY_MS)) return null;
-  if (hasReachedOut(reach)) return 'reached_out';
+  if (CALL_LIST_SHOW_REACHED_OUT && hasReachedOut(reach)) return 'reached_out';
   return isNewAndStrong(c, nowMs) ? 'new_strong' : null;
 }
 
