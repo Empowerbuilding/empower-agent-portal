@@ -388,6 +388,8 @@ export function contactIdsWithFinishedConcierge(notes: ConciergeNotes): Set<stri
 
 // ── Call list ─────────────────────────────────────────────────────────────────
 
+export const DAY_MS = 86_400_000;
+
 /** A lead counts as worked for this many days after a rep call, rep text or no-answer note. */
 export const CALL_LIST_WINDOW_DAYS = 5;
 
@@ -558,6 +560,27 @@ export function isRepCall(activity: Pick<CallListActivity, 'activity_type' | 'ti
   return typeof activity.title === 'string' && REP_CALL_TITLE.test(activity.title.trim());
 }
 
+/**
+ * Start of the title on the lead's own calls: "Missed call from …" (nobody
+ * answered), "Voicemail from …" (the lead left a voicemail) and "Hallie call — …"
+ * (the voice AI took it). An answered inbound call carries the word "Inbound".
+ * Not counted: "Missed Call — …", which is a rep's call that the lead missed, and
+ * titles that name no inbound call.
+ */
+const INBOUND_CALL_TITLE_START = /^(?:missed call from\b|voicemail from\b|hallie call\b)/i;
+const INBOUND_WORD = /\binbound\b/i;
+
+/**
+ * True for a `call` activity that shows the lead calling us in: a call nobody
+ * answered, a voicemail the lead left, a call that was answered, or a call the
+ * voice AI took. Whether a rep took the call is a separate question (`isRepCall`).
+ */
+export function isInboundCall(activity: Pick<CallListActivity, 'activity_type' | 'title'>): boolean {
+  if (activity.activity_type !== 'call') return false;
+  const title = typeof activity.title === 'string' ? activity.title.trim() : '';
+  return INBOUND_CALL_TITLE_START.test(title) || INBOUND_WORD.test(title);
+}
+
 export function isNoAnswerNote(content: string | null | undefined): boolean {
   return typeof content === 'string' && content.startsWith(NO_ANSWER_NOTE);
 }
@@ -614,14 +637,17 @@ export type CallListContactFacts = SignalFacts & ContactReachFacts & {
 };
 
 /**
- * The call-list rule: a consumer lead (not a builder, O&G or oil and gas contact) whose home
- * value, when on record, is not below CALL_LIST_MIN_HOME_VALUE; that is Promising,
- * Strong or
- * Ready, has no meeting on record, was not worked in the last
- * CALL_LIST_WINDOW_DAYS (rep call, rep text, no-answer note), and is not dead.
+ * The call-list exclusions: a consumer lead (not a builder, O&G, oil and gas, pool
+ * builder or subcontractor contact) whose home value, when on record, is not below
+ * CALL_LIST_MIN_HOME_VALUE; that is not dead, is not a customer (unless it is a
+ * study-set buyer who has not booked the design session that comes with the
+ * purchase), has no meeting on record, and was not worked in the last
+ * CALL_LIST_WINDOW_DAYS (rep call, rep text, no-answer note).
+ *
+ * The buying-signal tier is not checked here. A lead that passes is on the list
+ * only when `callListGroup` says so.
  */
 export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, sinceMs: number): boolean {
-  if (getTier(c) === 'early') return false;
   if (!isConsumerLead(c)) return false;
   if (!passesHomeValueRule(c)) return false;
   if (c.lifecycle_stage === 'dead') return false;
@@ -632,6 +658,123 @@ export function isOnCallList(c: CallListContactFacts, lookups: CallListLookups, 
   if (lookups.hasMeeting) return false;
   if (lookups.calledInWindow || lookups.textedInWindow || lookups.noAnswerInWindow || repTextedSince(c, sinceMs)) return false;
   return true;
+}
+
+/** A lead's text reply, email or inbound call counts as reaching out for this many days. */
+export const CALL_LIST_REACH_DAYS = 180;
+
+/** A lead created this recently can be on the list for its buying signals alone. */
+export const CALL_LIST_NEW_DAYS = 30;
+
+/**
+ * The `activities` rows that can show a lead reaching out: its text replies, its
+ * emails and its calls. Whether a call was inbound is read from its title
+ * (`isInboundCall`).
+ */
+export const CALL_LIST_REACH_ACTIVITY_TYPES = ['sms_received', 'email_received', 'call'] as const;
+
+/** How a lead has reached out to us. Each way puts the lead on the call list. */
+export interface CallListReach {
+  /** Replied to a text: an `sms_received` activity in the last CALL_LIST_REACH_DAYS days */
+  replied: boolean;
+  /** Emailed us: an `email_received` activity in the last CALL_LIST_REACH_DAYS days */
+  emailed: boolean;
+  /** Called us in: an inbound call activity in the last CALL_LIST_REACH_DAYS days (see `isInboundCall`) */
+  called: boolean;
+  /** Finished a Design Concierge, at any age */
+  concierge: boolean;
+}
+
+/** The three ways of reaching out that are read from `activities` rows */
+export type CallListReachActivityFacts = Pick<CallListReach, 'replied' | 'emailed' | 'called'>;
+
+/** Chip text for each way a lead reached out */
+export const CALL_LIST_REACH_LABELS: Record<keyof CallListReach, string> = {
+  replied: 'Replied to a text',
+  emailed: 'Emailed us',
+  called: 'Called us',
+  concierge: DESIGN_CONCIERGE_LABEL,
+};
+
+/** The ways this lead reached out, each with its chip text, in the order the chips show them. */
+export function getReachReasons(reach: CallListReach): Array<{ key: keyof CallListReach; label: string }> {
+  const keys: Array<keyof CallListReach> = ['replied', 'emailed', 'called', 'concierge'];
+  return keys.filter(key => reach[key] === true).map(key => ({ key, label: CALL_LIST_REACH_LABELS[key] }));
+}
+
+/**
+ * `activities` rows → how each contact reached out: an `sms_received` row,
+ * an `email_received` row, a `call` row whose title shows an inbound call.
+ * The rows are expected to come from inside the reach window; only their
+ * contact, type and title are read.
+ */
+export function reachOutByContact(
+  rows: ReadonlyArray<Pick<CallListActivity, 'contact_id' | 'activity_type' | 'title'>>,
+): Map<string, CallListReachActivityFacts> {
+  const out = new Map<string, CallListReachActivityFacts>();
+  for (const row of rows) {
+    if (!row.contact_id) continue;
+    let facts = out.get(row.contact_id);
+    if (!facts) {
+      facts = { replied: false, emailed: false, called: false };
+      out.set(row.contact_id, facts);
+    }
+    if (row.activity_type === 'sms_received') facts.replied = true;
+    else if (row.activity_type === 'email_received') facts.emailed = true;
+    else if (isInboundCall(row)) facts.called = true;
+  }
+  return out;
+}
+
+/** True when the lead has reached out to us in any of the four ways. */
+export function hasReachedOut(reach: CallListReach): boolean {
+  return getReachReasons(reach).length > 0;
+}
+
+/** The two groups the Call list is shown in. */
+export type CallListGroup = 'reached_out' | 'new_strong';
+
+/** Heading of each group */
+export const CALL_LIST_GROUP_LABELS: Record<CallListGroup, string> = {
+  reached_out: 'Reached out to us',
+  new_strong: 'New and strong',
+};
+
+/**
+ * True for a lead created in the last CALL_LIST_NEW_DAYS days whose tier is
+ * Ready or Strong (two or more buying signals).
+ */
+export function isNewAndStrong(c: SignalFacts & { created_at: string }, nowMs: number): boolean {
+  const created = new Date(c.created_at).getTime();
+  if (Number.isNaN(created) || created < nowMs - CALL_LIST_NEW_DAYS * DAY_MS) return false;
+  const tier = getTier(c);
+  return tier === 'ready' || tier === 'strong';
+}
+
+/**
+ * The call-list rule (Mitch, 12/7, 10:59pm). A lead is on the list when it
+ * passes every exclusion (`isOnCallList`) and has reached out to us — replied to
+ * a text, emailed, called in, or finished a Design Concierge — or when it is new
+ * and strong. Everything else is left off: older leads whose only facts are form
+ * answers, and Promising leads that have not reached out.
+ *
+ * Returns the group the lead is shown under, or null when it is left off. A lead
+ * that qualifies for both groups is shown under "Reached out to us".
+ */
+export function callListGroup(
+  c: CallListContactFacts & { created_at: string },
+  lookups: CallListLookups,
+  reach: CallListReach,
+  nowMs: number,
+): CallListGroup | null {
+  if (!isOnCallList(c, lookups, nowMs - CALL_LIST_WINDOW_DAYS * DAY_MS)) return null;
+  if (hasReachedOut(reach)) return 'reached_out';
+  return isNewAndStrong(c, nowMs) ? 'new_strong' : null;
+}
+
+/** "Reached out to us" first; inside a group, `compareCallListOrder`. */
+export function compareCallListGroups(a: { group: CallListGroup }, b: { group: CallListGroup }): number {
+  return Number(b.group === 'reached_out') - Number(a.group === 'reached_out');
 }
 
 // ── Sales Brain ───────────────────────────────────────────────────────────────

@@ -4,7 +4,14 @@ import { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
-import { TIER_LABELS, leadSourceText, noAnswerNoteRow } from '@/lib/leadSignals';
+import {
+  CALL_LIST_GROUP_LABELS,
+  getReachReasons,
+  getTierInfo,
+  leadSourceText,
+  noAnswerNoteRow,
+  type CallListGroup,
+} from '@/lib/leadSignals';
 import { loadCallList, type CallListEntry } from '@/lib/callList';
 import { LeadScoreBadge, LifecyclePill, OwnerBadge, WhaleBadge } from '../contacts/ContactBadges';
 import { ContactTierBadge, FactChip } from '../contacts/LeadFacts';
@@ -21,14 +28,46 @@ interface Props {
   ownerMap: Record<string, string>;
 }
 
-/** Rows shown at once */
+/** Rows shown at once, counted across both groups */
 const CALL_LIST_LIMIT = 25;
+
+/** The groups in the order they are shown */
+const CALL_LIST_GROUPS: CallListGroup[] = ['reached_out', 'new_strong'];
 
 const fullName = (c: { first_name: string; last_name: string }): string => `${c.first_name} ${c.last_name}`.trim();
 
 /**
- * The Call list section: Strong and Ready leads with no meeting on record that no
- * rep has worked in the last 5 days. The rule lives in lib/leadSignals and the
+ * The groups as they are on screen, each with the rows that fit in `limit`
+ * (counted from the first group, so "Show 25 more" fills it before it opens the
+ * second) and with `count`: every row the group holds. A group with no row on
+ * screen is left out.
+ */
+function visibleGroups(entries: CallListEntry[], limit: number) {
+  const groups: Array<{ group: CallListGroup; label: string; count: number; visible: CallListEntry[] }> = [];
+  let shown = 0;
+  for (const group of CALL_LIST_GROUPS) {
+    const rows = entries.filter(e => e.group === group);
+    const visible = rows.slice(0, Math.max(0, limit - shown));
+    shown += visible.length;
+    if (visible.length > 0) groups.push({ group, label: CALL_LIST_GROUP_LABELS[group], count: rows.length, visible });
+  }
+  return groups;
+}
+
+/** A chip for one way the lead reached out to us. Green, to tell it from the fact chips beside it. */
+function ReachChip({ value }: { value: string }) {
+  return (
+    <span style={{ padding: '3px 9px', borderRadius: 4, fontSize: 11, fontWeight: 600, background: '#dcfce7', border: '1px solid #bbf7d0', color: '#15803d' }}>
+      {value}
+    </span>
+  );
+}
+
+/**
+ * The Call list section, in two groups: the leads who reached out to us (replied
+ * to a text, emailed, called in, finished a Design Concierge) and the new leads
+ * that are Ready or Strong. None has a meeting on record, or a rep call, rep text
+ * or no-answer note in the last 5 days. The rule lives in lib/leadSignals and the
  * reading in lib/callList; this component shows the rows and their actions.
  */
 export default function CallListClient({ entries: initialEntries, error: initialError, orgSlug, crmUrl, crmKey, ownerMap }: Props) {
@@ -104,11 +143,17 @@ export default function CallListClient({ entries: initialEntries, error: initial
 
   const stopRowClick = (e: React.MouseEvent) => e.stopPropagation();
   const openContact = (id: string) => router.push(`/${orgSlug}/crm/contacts/${id}`);
+  const groups = visibleGroups(entries, limit);
 
-  // How many leads on the list are in each tier, in the order they are shown
-  const tierCounts = (['ready', 'strong', 'promising'] as const)
-    .map(tier => [TIER_LABELS[tier], entries.filter(e => e.tier === tier).length] as const)
-    .filter(([, count]) => count > 0);
+  // How many leads on the list carry each tier label, strongest first (a lead who
+  // reached out can be Early or not rated yet, so those are counted as well)
+  const tierCounts: Array<[string, number]> = [];
+  for (const e of entries) {
+    const label = getTierInfo(e).label;
+    const counted = tierCounts.find(([shown]) => shown === label);
+    if (counted) counted[1] += 1;
+    else tierCounts.push([label, 1]);
+  }
 
   const actionStyle: React.CSSProperties = {
     padding: '6px 10px', display: 'inline-flex', alignItems: 'center', gap: 4,
@@ -139,9 +184,9 @@ export default function CallListClient({ entries: initialEntries, error: initial
             </>
           )}
           <span>
-            Leads with no meeting booked and no rep call, rep text or no-answer note in the last 5 days.
-            Ready and Strong come first, then Promising: one buying signal, lifted by a near-term timeline,
-            a home value of $500k or more, or a message left in the cost calculator.
+            Leads who reached out to us — replied to a text, emailed, called in or finished a Design Concierge —
+            and new leads with two or more buying signals. Nobody with a meeting booked, or a rep call, rep
+            text or no-answer note in the last 5 days.
           </span>
         </div>
       </div>
@@ -161,76 +206,89 @@ export default function CallListClient({ entries: initialEntries, error: initial
         !error && <div style={noticeStyle}>Nobody to call right now.</div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {entries.slice(0, limit).map(e => {
-            const busy = busyId === e.id;
-            const disabled = busyId != null;
-            return (
-              <div
-                key={e.id}
-                className="contact-list-row"
-                onClick={() => openContact(e.id)}
-                style={{
-                  display: 'flex', flexDirection: 'column',
-                  padding: '12px 14px', background: 'var(--surface)',
-                  border: '1px solid var(--border)', borderRadius: 8,
-                  cursor: 'pointer', gap: 8,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <Link href={`/${orgSlug}/crm/contacts/${e.id}`} onClick={stopRowClick} className="contact-row-name"
-                      style={{ fontWeight: 600, fontSize: 14, color: 'var(--text)', textDecoration: 'none' }}>
-                      {fullName(e)}
-                    </Link>
-                    <div className="contact-row-meta" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      {e.phone && <span>{e.phone}</span>}
-                      {e.email && <span>{e.email}</span>}
-                      {e.ageDays != null && <span>{e.ageDays}d old</span>}
-                      {e.lead_source && (
-                        <span style={{ color: '#60a5fa', fontSize: 11, fontWeight: 600, background: 'rgba(96,165,250,0.12)', border: '1px solid rgba(96,165,250,0.3)', borderRadius: 4, padding: '1px 6px', letterSpacing: '0.02em' }}>
-                          {leadSourceText(e.lead_source)}
-                        </span>
+          {groups.map(g => (
+            <section key={g.group} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {/* The group heading, with a count of every lead the group holds */}
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
+                <h2 style={{ margin: 0, fontSize: 14, fontWeight: 700, color: 'var(--text)' }}>{g.label}</h2>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>{g.count} {g.count === 1 ? 'lead' : 'leads'}</span>
+              </div>
+              {g.visible.map(e => {
+                // A lead in "Reached out to us" shows why it is there; in the other group the heading says it.
+                const reasons = e.group === 'reached_out' ? getReachReasons(e.reach) : [];
+                const busy = busyId === e.id;
+                const disabled = busyId != null;
+                return (
+                  <div
+                    key={e.id}
+                    className="contact-list-row"
+                    onClick={() => openContact(e.id)}
+                    style={{
+                      display: 'flex', flexDirection: 'column',
+                      padding: '12px 14px', background: 'var(--surface)',
+                      border: '1px solid var(--border)', borderRadius: 8,
+                      cursor: 'pointer', gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <Link href={`/${orgSlug}/crm/contacts/${e.id}`} onClick={stopRowClick} className="contact-row-name"
+                          style={{ fontWeight: 600, fontSize: 14, color: 'var(--text)', textDecoration: 'none' }}>
+                          {fullName(e)}
+                        </Link>
+                        <div className="contact-row-meta" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          {e.phone && <span>{e.phone}</span>}
+                          {e.email && <span>{e.email}</span>}
+                          {e.ageDays != null && <span>{e.ageDays}d old</span>}
+                          {e.lead_source && (
+                            <span style={{ color: '#60a5fa', fontSize: 11, fontWeight: 600, background: 'rgba(96,165,250,0.12)', border: '1px solid rgba(96,165,250,0.3)', borderRadius: 4, padding: '1px 6px', letterSpacing: '0.02em' }}>
+                              {leadSourceText(e.lead_source)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <LifecyclePill stage={e.lifecycle_stage} />
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <LeadScoreBadge score={e.lead_score} />
+                      <ContactTierBadge contact={e} />
+                      <WhaleBadge tier={e.whale_tier} score={e.whale_score} />
+                      <OwnerBadge ownerId={e.owner_id} ownerMap={ownerMap} />
+                    </div>
+
+                    {/* Why the lead is in its group, then the facts that earned the tier (the Design Concierge
+                        chip stands for both when the lead is in "Reached out to us" for finishing one) */}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {reasons.map(r => <ReachChip key={r.key} value={r.label} />)}
+                      {e.signals.filter(sig => sig.key !== 'concierge' || !reasons.some(r => r.key === 'concierge')).map(sig => <FactChip key={sig.key} value={sig.label} />)}
+                      {e.boosters.map(b => <FactChip key={b.key} value={b.label} />)}
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {e.phone && (
+                        <a href={`tel:${e.phone}`} className="call-list-action" style={actionStyle} onClick={stopRowClick}>📞 Call</a>
                       )}
+                      {e.phone && (
+                        <a href={`sms:${e.phone}`} className="call-list-action" style={actionStyle} onClick={stopRowClick}>💬 Text</a>
+                      )}
+                      <button className="call-list-action" style={actionStyle} onClick={ev => { ev.stopPropagation(); openContact(e.id); }}>
+                        Open
+                      </button>
+                      <button className="call-list-action" style={{ ...actionStyle, opacity: disabled ? 0.5 : 1 }} disabled={disabled}
+                        onClick={ev => { ev.stopPropagation(); markNoAnswer(e); }}>
+                        {busy ? 'Saving…' : 'No answer'}
+                      </button>
+                      <button className="call-list-action" style={{ ...actionStyle, color: '#f87171', borderColor: '#ef444455', opacity: disabled ? 0.5 : 1 }} disabled={disabled}
+                        onClick={ev => { ev.stopPropagation(); setConfirmNotInterested(e); }}>
+                        Not interested
+                      </button>
                     </div>
                   </div>
-                  <LifecyclePill stage={e.lifecycle_stage} />
-                </div>
-
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <LeadScoreBadge score={e.lead_score} />
-                  <ContactTierBadge contact={e} />
-                  <WhaleBadge tier={e.whale_tier} score={e.whale_score} />
-                  <OwnerBadge ownerId={e.owner_id} ownerMap={ownerMap} />
-                </div>
-
-                {/* The facts that earned the tier */}
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {e.signals.map(sig => <FactChip key={sig.key} value={sig.label} />)}
-                  {e.boosters.map(b => <FactChip key={b.key} value={b.label} />)}
-                </div>
-
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                  {e.phone && (
-                    <a href={`tel:${e.phone}`} className="call-list-action" style={actionStyle} onClick={stopRowClick}>📞 Call</a>
-                  )}
-                  {e.phone && (
-                    <a href={`sms:${e.phone}`} className="call-list-action" style={actionStyle} onClick={stopRowClick}>💬 Text</a>
-                  )}
-                  <button className="call-list-action" style={actionStyle} onClick={ev => { ev.stopPropagation(); openContact(e.id); }}>
-                    Open
-                  </button>
-                  <button className="call-list-action" style={{ ...actionStyle, opacity: disabled ? 0.5 : 1 }} disabled={disabled}
-                    onClick={ev => { ev.stopPropagation(); markNoAnswer(e); }}>
-                    {busy ? 'Saving…' : 'No answer'}
-                  </button>
-                  <button className="call-list-action" style={{ ...actionStyle, color: '#f87171', borderColor: '#ef444455', opacity: disabled ? 0.5 : 1 }} disabled={disabled}
-                    onClick={ev => { ev.stopPropagation(); setConfirmNotInterested(e); }}>
-                    Not interested
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+                );
+              })}
+            </section>
+          ))}
         </div>
       )}
 
