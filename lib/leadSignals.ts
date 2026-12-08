@@ -118,6 +118,10 @@ export interface SignalFacts {
   timeline?: string | null;
   /** The contact has a finished Design Concierge (see `finishedDesignConcierge`) */
   design_concierge?: boolean | null;
+  /** Estimated value of the lead's current home, when a property record is on file */
+  attom_avm_value?: number | null;
+  /** The lead left a message in the cost calculator (see `CALCULATOR_MESSAGE_MIN_LENGTH`) */
+  calculator_message?: boolean | null;
 }
 
 export type SignalKey = 'stage' | 'land' | 'financing' | 'purchase' | 'concierge';
@@ -128,11 +132,12 @@ export interface BuyingSignal {
   label: string;
 }
 
-export type Tier = 'ready' | 'strong' | 'early';
+export type Tier = 'ready' | 'strong' | 'promising' | 'early';
 
 export const TIER_LABELS: Record<Tier, string> = {
   ready: 'Ready',
   strong: 'Strong',
+  promising: 'Promising',
   early: 'Early',
 };
 
@@ -141,15 +146,16 @@ export const BUYING_SIGNAL_TOTAL = 5;
 
 /** Higher rank sorts first. */
 export const TIER_RANK: Record<Tier, number> = {
-  ready: 3,
-  strong: 2,
+  ready: 4,
+  strong: 3,
+  promising: 2,
   early: 1,
 };
 
 /** Shown instead of "Early" when the lead has answered none of the questions. */
 export const NOT_RATED_LABEL = 'Not rated yet';
 
-const SIGNAL_MIN_FOR: Record<Tier, number> = { ready: 3, strong: 2, early: 0 };
+const SIGNAL_MIN_FOR: Record<Tier, number> = { ready: 3, strong: 2, promising: 1, early: 0 };
 
 const isFilled = (value: string | null | undefined): value is string =>
   typeof value === 'string' && value.trim() !== '';
@@ -180,12 +186,60 @@ export function getBuyingSignals(c: SignalFacts): BuyingSignal[] {
   return signals;
 }
 
-/** 3 or more signals = Ready, 2 = Strong, 0 or 1 = Early. */
+/**
+ * 3 or more buying signals = Ready; exactly 2 = Strong. Promising is exactly
+ * 1 buying signal with a booster, or no buying signal with 2 boosters
+ * (Mitch, 12/7). Everything else is Early.
+ */
 export function getTier(c: SignalFacts): Tier {
   const count = getBuyingSignals(c).length;
   if (count >= SIGNAL_MIN_FOR.ready) return 'ready';
   if (count >= SIGNAL_MIN_FOR.strong) return 'strong';
+  const boosters = getBoosters(c).length;
+  if ((count === 1 && boosters >= 1) || boosters >= 2) return 'promising';
   return 'early';
+}
+
+// ── Boosters ─────────────────────────────────────────────────────────────────
+
+export type BoosterKey = 'timing' | 'home_value' | 'calculator_message';
+
+export interface Booster {
+  key: BoosterKey;
+  /** Chip text for the fact that earned the booster */
+  label: string;
+}
+
+/** A home value at or above this amount is a booster. */
+export const BOOSTER_HOME_VALUE = 500000;
+
+/** "How soon" answers that mean the lead wants to build within about three months. */
+const NEAR_TERM_TIMELINES = ['0_3mo', 'asap', '1-3mo'];
+
+/** Shortest message in the cost calculator that counts as leaving a message. */
+export const CALCULATOR_MESSAGE_MIN_LENGTH = 15;
+
+/** Form sources whose message box is the cost calculator's. */
+export const CALCULATOR_SOURCES = ['cost_calc', 'shopify_cost_calc'];
+
+/**
+ * The boosters this contact has. A booster alone does not make a lead Strong:
+ * one booster lifts a lead with a single buying signal to Promising (see `getTier`).
+ */
+export function getBoosters(c: SignalFacts): Booster[] {
+  const boosters: Booster[] = [];
+  if (c.timeline != null && NEAR_TERM_TIMELINES.includes(c.timeline)) {
+    boosters.push({ key: 'timing', label: 'Builds in 0-3 months' });
+  }
+  const homeValue = Number(c.attom_avm_value);
+  const highHomeValue = c.attom_avm_value != null && Number.isFinite(homeValue) && homeValue >= BOOSTER_HOME_VALUE;
+  if (highHomeValue) {
+    boosters.push({ key: 'home_value', label: 'Home value $500k+' });
+  }
+  if (c.calculator_message === true && highHomeValue) {
+    boosters.push({ key: 'calculator_message', label: 'Calculator message' });
+  }
+  return boosters;
 }
 
 /** True when at least one of the five qualification questions has an answer. */
@@ -213,16 +267,19 @@ export function hasFactColumns(contact: object): boolean {
 
 export interface TierInfo {
   tier: Tier;
-  /** "Ready", "Strong", "Early" or "Not rated yet" */
+  /** "Ready", "Strong", "Promising", "Early" or "Not rated yet" */
   label: string;
   signals: BuyingSignal[];
+  /** The boosters this contact has (one of them lifts a one-signal lead to Promising) */
+  boosters: Booster[];
 }
 
 export function getTierInfo(c: SignalFacts): TierInfo {
   const signals = getBuyingSignals(c);
+  const boosters = getBoosters(c);
   const tier = getTier(c);
   const label = tier === 'early' && !hasAnsweredQuestions(c) ? NOT_RATED_LABEL : TIER_LABELS[tier];
-  return { tier, label, signals };
+  return { tier, label, signals, boosters };
 }
 
 /**

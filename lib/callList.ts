@@ -7,6 +7,8 @@
 // tells whether a CRM has the lead-fact columns.
 import { createClient } from '@supabase/supabase-js';
 import {
+  CALCULATOR_MESSAGE_MIN_LENGTH,
+  CALCULATOR_SOURCES,
   CALL_LIST_WINDOW_DAYS,
   CONCIERGE_SOURCE_PREFIX,
   CONCIERGE_SUMMARY_PREFIX,
@@ -16,6 +18,7 @@ import {
   contactIdsIn,
   contactIdsWithMeeting,
   contactIdsWithNoAnswerNote,
+  getBoosters,
   getBuyingSignals,
   getTier,
   hasCallListBudget,
@@ -24,6 +27,7 @@ import {
   isRepCall,
   smsSentByRep,
   type CallListActivity,
+  type Booster,
   type BuyingSignal,
   type ConciergeNote,
   type SignalFacts,
@@ -57,18 +61,23 @@ export interface CallListEntry extends CallListContact {
   tier: CallListTier;
   /** The facts that earned the tier */
   signals: BuyingSignal[];
+  /** The boosters on this lead (one of them lifts a one-signal lead to Promising) */
+  boosters: Booster[];
   /** Whole days between creation and the moment the list was loaded */
   ageDays: number | null;
 }
 
 /**
- * Contacts with at least one of the four column signals. Each one could reach
- * Strong or Ready (with a finished Design Concierge when it has only one), so
- * each one gets the notes lookup; the tier itself is computed in leadSignals.
+ * Contacts with at least one of the four column signals, a near-term timeline,
+ * or a home value of $500,000 or more. Each one could reach Promising, Strong or
+ * Ready (with a finished Design Concierge or a booster when it has only one
+ * signal), so each one gets the notes lookup; the tier itself is computed in
+ * leadSignals.
  */
 const CANDIDATE_FILTER =
   'project_stage.in.(concept_budget,ready_for_bid),land_status.in.(owned,under_contract),' +
-  'financing_status.in.(cash,approved,pre_approved),lead_source.eq.shopify_order';
+  'financing_status.in.(cash,approved,pre_approved),lead_source.eq.shopify_order,' +
+  'timeline.in.(0_3mo,asap,1-3mo),attom_avm_value.gte.500000';
 
 const CANDIDATE_COLUMNS =
   'id, first_name, last_name, email, phone, lead_score, whale_score, whale_tier, lifecycle_stage, client_type, ' +
@@ -156,6 +165,24 @@ export async function crmHasLeadFactColumns(crmUrl: string, crmKey: string): Pro
  * id. Read in id batches, a few batches at a time.
  * Throws when `notes` cannot be read.
  */
+/** A `form_submit` row from the cost calculator, as the calculator-message lookup reads it */
+interface CalculatorFormRow {
+  contact_id?: string | null;
+  metadata?: { form_data?: { message?: unknown } } | null;
+}
+
+/** Ids of the contacts who left a message in the cost calculator (a booster; see `getBoosters`) */
+export function contactIdsWithCalculatorMessage(rows: ReadonlyArray<CalculatorFormRow>): string[] {
+  const ids: string[] = [];
+  for (const row of rows) {
+    const message = row.metadata?.form_data?.message;
+    if (row.contact_id && typeof message === 'string' && message.trim().length >= CALCULATOR_MESSAGE_MIN_LENGTH && !ids.includes(row.contact_id)) {
+      ids.push(row.contact_id);
+    }
+  }
+  return ids;
+}
+
 export async function loadConciergeNotes(crm: CrmClient, ids: ReadonlyArray<string>): Promise<Map<string, ConciergeNote[]>> {
   const out = new Map<string, ConciergeNote[]>();
   const unique = Array.from(new Set(ids.filter(Boolean)));
@@ -233,6 +260,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   const textedIds = new Set<string>();
   const noAnswerIds = new Set<string>();
   const conciergeIds = new Set<string>();
+  const calculatorMessageIds = new Set<string>();
   const conciergeSummary = new Map<string, ConciergeNote>();
 
   // The lookups run a few batches at a time (five requests per batch). One failed
@@ -246,7 +274,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
       // note the same way the contact page's "Add Note" writes. `notes` is read
       // for markers written there by the first version of the call list, and
       // (loadConciergeNotes) for the Design Concierge summary and source notes.
-      const [meetings, activities, markerNotes, conciergeNotes] = await Promise.all([
+      const [meetings, activities, markerNotes, conciergeNotes, calculatorForms] = await Promise.all([
         crm.from('scheduled_meetings').select('contact_id, status').in('contact_id', ids),
         crm
           .from('activities')
@@ -256,8 +284,14 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
           .gte('created_at', sinceIso),
         crm.from('notes').select('contact_id, content').in('contact_id', ids).gte('created_at', sinceIso),
         loadConciergeNotes(crm, ids),
+        crm
+          .from('activities')
+          .select('contact_id, metadata')
+          .in('contact_id', ids)
+          .eq('activity_type', 'form_submit')
+          .in('metadata->>source', CALCULATOR_SOURCES),
       ]);
-      const failed = [meetings, activities, markerNotes].find(r => r.error);
+      const failed = [meetings, activities, markerNotes, calculatorForms].find(r => r.error);
       if (failed?.error) throw new CallListReadError(failed.error.message, failed.error.code);
 
       for (const id of contactIdsWithMeeting(rowsAs<{ contact_id: string | null; status?: string | null }>(meetings.data))) meetingIds.add(id);
@@ -270,6 +304,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
       // The finished-Concierge rule, then the newest note that mentions "Summary:"
       // per contact (the budget rule below reads it whether or not it is finished)
       for (const id of contactIdsWithFinishedConcierge(conciergeNotes)) conciergeIds.add(id);
+      for (const id of contactIdsWithCalculatorMessage(rowsAs<CalculatorFormRow>(calculatorForms.data ?? []))) calculatorMessageIds.add(id);
       for (const [id, rows] of conciergeNotes) {
         for (const row of rows) {
           if (typeof row.content !== 'string' || !row.content.includes(CONCIERGE_SUMMARY_PREFIX)) continue;
@@ -289,7 +324,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
   }
 
   return candidates
-    .map(c => ({ ...c, design_concierge: conciergeIds.has(c.id) }))
+    .map(c => ({ ...c, design_concierge: conciergeIds.has(c.id), calculator_message: calculatorMessageIds.has(c.id) }))
     .filter(c =>
       !lowBudgetIds.has(c.id) &&
       isOnCallList(
@@ -306,7 +341,7 @@ export async function loadCallList(crmUrl: string, crmKey: string, now: number =
     .flatMap((c): CallListEntry[] => {
       const tier = getTier(c);
       if (tier === 'early') return [];
-      return [{ ...c, design_concierge: c.design_concierge === true, tier, signals: getBuyingSignals(c), ageDays: ageInDays(c.created_at, now) }];
+      return [{ ...c, design_concierge: c.design_concierge === true, tier, signals: getBuyingSignals(c), boosters: getBoosters(c), ageDays: ageInDays(c.created_at, now) }];
     })
     .sort(compareCallListOrder);
 }

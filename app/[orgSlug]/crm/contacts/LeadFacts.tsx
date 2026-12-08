@@ -20,11 +20,12 @@ import {
 const TIER_STYLES: Record<Tier | 'unrated', { bg: string; color: string }> = {
   ready: { bg: '#dcfce7', color: '#15803d' },
   strong: { bg: '#ede9fe', color: '#7c3aed' },
+  promising: { bg: '#fef3c7', color: '#b45309' },
   early: { bg: '#f3f4f6', color: '#6b7280' },
   unrated: { bg: '#f3f4f6', color: '#9ca3af' },
 };
 
-/** "Ready", "Strong", "Early" or "Not rated yet" — sits beside the lead score badge. */
+/** "Ready", "Strong", "Promising", "Early" or "Not rated yet" — sits beside the lead score badge. */
 export function TierBadge({ tier, label }: { tier: Tier; label: string }) {
   const s = TIER_STYLES[label === NOT_RATED_LABEL ? 'unrated' : tier];
   return (
@@ -136,7 +137,7 @@ function StatedBudgetWords({ text }: { text: string }) {
  * one exists.
  */
 export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = null, showFactChips = true }: BuyingSignalsCardProps) {
-  const { tier, label, signals } = getTierInfo({ ...contact, design_concierge: designConcierge != null });
+  const { tier, label, signals, boosters } = getTierInfo({ ...contact, design_concierge: designConcierge != null });
   const brain = salesBrainRun ? readSalesBrainOutput(salesBrainRun.output) : null;
   const statedBudget = brain?.budgetStated ?? null;
 
@@ -147,6 +148,9 @@ export function BuyingSignalsCard({ contact, salesBrainRun, designConcierge = nu
           <TierBadge tier={tier} label={label} />
           <span style={{ fontSize: 13, color: 'var(--text)' }}>
             <strong>{signals.length}</strong> of {BUYING_SIGNAL_TOTAL} buying signals
+            {boosters.length > 0 && (
+              <span style={{ color: 'var(--muted)' }}> · {boosters.map(b => b.label).join(', ')}</span>
+            )}
           </span>
         </div>
         {showFactChips && (

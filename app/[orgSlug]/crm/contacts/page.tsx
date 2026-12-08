@@ -11,7 +11,7 @@ import { contactIdsWithFinishedConcierge, tierChangesWithConcierge } from '@/lib
 const LIST_COLUMNS = 'id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at';
 // The lead-fact columns behind the buying-signal tier. CRMs provisioned without them
 // reject the query (Postgres 42703, undefined column) and are read without them instead.
-const FACT_COLUMNS = 'project_stage, land_status, financing_status, budget_range, timeline';
+const FACT_COLUMNS = 'project_stage, land_status, financing_status, budget_range, timeline, attom_avm_value';
 
 export default async function ContactsPage({ params }: { params: Promise<{ orgSlug: string }> }) {
   const { orgSlug } = await params;

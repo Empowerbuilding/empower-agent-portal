@@ -55,7 +55,7 @@ const PAGE_SIZE = 50;
 
 // Columns every list query reads (the server query in page.tsx builds the same two lists).
 const LIST_COLUMNS = 'id, first_name, last_name, email, phone, lead_score, lead_score_reason, whale_score, whale_tier, lifecycle_stage, lead_source, client_type, owner_id, created_at';
-const FACT_COLUMNS = 'project_stage, land_status, financing_status, budget_range, timeline';
+const FACT_COLUMNS = 'project_stage, land_status, financing_status, budget_range, timeline, attom_avm_value';
 const CONTACT_COLUMNS = `${LIST_COLUMNS}, ${FACT_COLUMNS}, companies(name)`;
 const CONTACT_COLUMNS_WITHOUT_FACTS = `${LIST_COLUMNS}, companies(name)`;
 

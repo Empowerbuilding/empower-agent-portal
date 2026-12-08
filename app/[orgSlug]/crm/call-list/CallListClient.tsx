@@ -194,6 +194,7 @@ export default function CallListClient({ entries: initialEntries, error: initial
                 {/* The facts that earned the tier */}
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {e.signals.map(sig => <FactChip key={sig.key} value={sig.label} />)}
+                  {e.boosters.map(b => <FactChip key={b.key} value={b.label} />)}
                 </div>
 
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
