@@ -1,11 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@supabase/supabase-js';
 import Markdown from '@/components/ui/Markdown';
 import CallButton from '@/components/calls/CallButton';
+import PassButton from '@/components/calls/PassButton';
+import { callPending } from '@/lib/leadCards';
 import { noAnswerNoteRow } from '@/lib/leadSignals';
 import type { LeadCard } from '@/lib/leadsToCall';
 
@@ -24,6 +26,8 @@ interface Props {
 
 /** How often the page asks the server for the list again (cards come and go every hour) */
 const REFRESH_MS = 5 * 60_000;
+/** How long the "calling you now" note stays above the list */
+const CALLING_NOTE_MS = 2 * 60_000;
 
 function acted(iso: string): string {
   const at = new Date(iso);
@@ -35,9 +39,9 @@ function acted(iso: string): string {
 
 /**
  * The Call list: the leads-to-call cards that are in the Lead Alerts channel right now, newest
- * lead first. "Call" starts the bridged call (the rep's phone rings first). "No answer" and
- * "Not interested" write to the CRM, and the hourly job takes the card out of the channel and
- * this list on its next run.
+ * lead first. "Call" starts the bridged call (the rep's phone rings first). "Pass" takes the lead
+ * off the list. "No answer" and "Not interested" write to the CRM, and the hourly job takes the
+ * card out of the channel and this list on its next run.
  */
 export default function LeadsToCallClient({ leads: initialLeads, loadError: initialLoadError, orgSlug, crmUrl, crmKey, repName }: Props) {
   const router = useRouter();
@@ -48,14 +52,47 @@ export default function LeadsToCallClient({ leads: initialLeads, loadError: init
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmNotInterested, setConfirmNotInterested] = useState<LeadCard | null>(null);
+  /** The lead whose call was just started from this page */
+  const [calling, setCalling] = useState<LeadCard | null>(null);
+  /** Leads the rep asked to see again after starting a call */
+  const [revealed, setRevealed] = useState<Set<string>>(new Set());
+  // Rows this page took down itself. They stay down when the page refreshes, until the hourly job
+  // has moved their cards out of the channel.
+  const takenDown = useRef(new Set<string>());
 
   useEffect(() => {
     const timer = setInterval(() => router.refresh(), REFRESH_MS);
     return () => clearInterval(timer);
   }, [router]);
 
+  // A refresh brings the cards that are in the channel now; keep the rows in step with it
+  useEffect(() => {
+    setLeads(initialLeads.filter(lead => !takenDown.current.has(lead.id)));
+  }, [initialLeads]);
+
+  useEffect(() => {
+    if (!calling) return;
+    const timer = setTimeout(() => setCalling(null), CALLING_NOTE_MS);
+    return () => clearTimeout(timer);
+  }, [calling]);
+
   function drop(id: string) {
+    takenDown.current.add(id);
     setLeads(prev => prev.filter(lead => lead.id !== id));
+  }
+
+  // The row leaves the list now. It stays off until the hourly job has taken the card out of the
+  // channel, unless the rep asks to see it again.
+  function callStarted(lead: LeadCard) {
+    setLeads(prev => prev.map(row => row.id === lead.id
+      ? { ...row, callRequested: { at: new Date().toISOString(), by: 'me' } }
+      : row));
+    setCalling(lead);
+  }
+
+  function showAgain(lead: LeadCard) {
+    setRevealed(prev => new Set(prev).add(lead.id));
+    setCalling(null);
   }
 
   // The same note the contact page's "Add Note" writes. The leads-to-call job reads it as a
@@ -98,14 +135,16 @@ export default function LeadsToCallClient({ leads: initialLeads, loadError: init
     padding: 32, textAlign: 'center', color: 'var(--muted)', fontSize: 14,
     border: '1px solid var(--border)', borderRadius: 8,
   };
-  const muted = { fontSize: 12, color: 'var(--muted)' };
+  const muted = { fontSize: 12, color: 'var(--muted)' as string };
+
+  const rows = leads.filter(lead => revealed.has(lead.id) || !callPending(lead.callRequested));
 
   return (
     <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <h1 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: 'var(--text)' }}>Call list</h1>
-          <span style={muted}>{leads.length} lead{leads.length === 1 ? '' : 's'} to call</span>
+          <span style={muted}>{rows.length} lead{rows.length === 1 ? '' : 's'} to call</span>
         </div>
         <div style={{ ...muted, display: 'flex', flexDirection: 'column', gap: 2 }}>
           <span>
@@ -114,10 +153,19 @@ export default function LeadsToCallClient({ leads: initialLeads, loadError: init
           </span>
           <span>
             Press Call and your own phone rings first, from the Barnhaus line. When you answer, the lead is
-            called and the call is recorded and transcribed.
+            called and the call is recorded and transcribed. Press Pass to take a lead off the list.
           </span>
         </div>
       </div>
+
+      {calling && (
+        <div role="status" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '10px 12px', background: '#16a34a15', border: '1px solid #16a34a40', borderRadius: 6, fontSize: 13, color: 'var(--text)' }}>
+          <span>☎️ Calling you now from the Barnhaus line. Answer to be connected to <strong>{calling.name}</strong>.</span>
+          <button type="button" onClick={() => showAgain(calling)} style={{ background: 'none', border: 'none', color: 'var(--accent)', cursor: 'pointer', fontSize: 12, padding: 0, textDecoration: 'underline' }}>
+            Didn&apos;t ring? Show {calling.name.trim().split(/\s+/)[0] || 'the lead'} again
+          </button>
+        </div>
+      )}
 
       {loadError && (
         <div role="alert" style={{ ...noticeStyle, color: '#f87171', textAlign: 'left' }}>
@@ -131,11 +179,11 @@ export default function LeadsToCallClient({ leads: initialLeads, loadError: init
         </div>
       )}
 
-      {leads.length === 0 ? (
+      {rows.length === 0 ? (
         <div style={noticeStyle}>Nobody to call right now. New leads land here as they come in.</div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {leads.map(lead => {
+          {rows.map(lead => {
             const busy = busyId === lead.id;
             const disabled = busyId != null;
             const open = openId === lead.id;
@@ -172,12 +220,19 @@ export default function LeadsToCallClient({ leads: initialLeads, loadError: init
                   </div>
                 )}
 
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 2 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'flex-start', marginTop: 2 }}>
                   <CallButton
                     cardId={lead.id}
                     phone={lead.phone}
                     name={lead.name}
                     repName={repName}
+                    onStarted={() => callStarted(lead)}
+                  />
+                  <PassButton
+                    cardId={lead.id}
+                    name={lead.name}
+                    repName={repName}
+                    onPassed={() => drop(lead.id)}
                   />
                   <button className="call-list-action" style={actionStyle} onClick={() => setOpenId(open ? null : lead.id)}>
                     {open ? 'Hide details' : 'Details'}

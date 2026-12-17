@@ -39,3 +39,9 @@ export function dialablePhone(phone: unknown): string | null {
 
 /** The channel whose leads-to-call cards carry the Call button. */
 export const LEADS_TO_CALL_CHANNEL = 'barnhaus-atlas-lead-alerts';
+
+/** The hidden channel that holds leads-to-call cards taken out of the channel; the hourly job moves cards to the same one. */
+export const LEADS_ARCHIVE_CHANNEL = 'barnhaus-lead-alerts-archive';
+
+/** The note the Pass button writes on the lead's CRM record */
+export const PASS_NOTE = 'Call list: passed';

@@ -9,6 +9,8 @@ import { createClient } from '@/lib/supabase/client';
 import { PortalChannel, PortalMessage } from '@/lib/types';
 import Markdown from '@/components/ui/Markdown';
 import CallButton from '@/components/calls/CallButton';
+import PassButton from '@/components/calls/PassButton';
+import { callPending, type CallRequest } from '@/lib/leadCards';
 
 interface Props {
   channel: PortalChannel;
@@ -86,7 +88,7 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
   }
 
   function selectAll() {
-    setSelected(selected.size === messages.length ? new Set() : new Set(messages.map(m => m.id)));
+    setSelected(selected.size === shown.length ? new Set() : new Set(shown.map(m => m.id)));
   }
 
   async function deleteSelected() {
@@ -96,7 +98,11 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
     for (const id of ids) await supabase.from('portal_messages').delete().eq('id', id);
   }
 
-  const allSelected = selected.size === messages.length && messages.length > 0;
+  // A card that a call was started from stays off until the hourly job has taken it out of the
+  // channel. The rep who started the call still has it on screen while the button rests; it is then
+  // taken out of this list below. Everyone who loads the channel again does not see it.
+  const shown = messages.filter(m => m.metadata?.alert_type !== 'lead_call' || !callPending(m.metadata.call_requested as CallRequest | undefined));
+  const allSelected = selected.size === shown.length && shown.length > 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
@@ -151,8 +157,8 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
       </div>
 
       <div className="feed-list" ref={listRef}>
-        {messages.length === 0 && <div className="empty-state"><span className="icon">{channel.icon}</span><span className="label">No updates yet</span></div>}
-        {messages.map(msg => (
+        {shown.length === 0 && <div className="empty-state"><span className="icon">{channel.icon}</span><span className="label">No updates yet</span></div>}
+        {shown.map(msg => (
           <div key={msg.id} id={`msg-${msg.id}`} className="feed-card" style={{ display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
             {deleteMode && (
               <input type="checkbox" checked={selected.has(msg.id)} onChange={e => handleSelect(msg.id, e.target.checked)}
@@ -164,14 +170,23 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
                 <span>{formatTime(msg.created_at)}</span>
               </div>
               <div className="feed-card-body"><Markdown content={msg.content} /></div>
-              {/* A leads-to-call card carries the button that starts the bridged call */}
+              {/* A leads-to-call card carries the button that starts the bridged call, and Pass */}
               {msg.metadata?.alert_type === 'lead_call' && (
-                <CallButton
-                  cardId={msg.id}
-                  phone={typeof msg.metadata.contact_phone === 'string' && msg.metadata.contact_phone ? msg.metadata.contact_phone : null}
-                  name={typeof msg.metadata.contact_name === 'string' ? msg.metadata.contact_name : null}
-                  repName={callRepName}
-                />
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+                  <CallButton
+                    cardId={msg.id}
+                    phone={typeof msg.metadata.contact_phone === 'string' && msg.metadata.contact_phone ? msg.metadata.contact_phone : null}
+                    name={typeof msg.metadata.contact_name === 'string' ? msg.metadata.contact_name : null}
+                    repName={callRepName}
+                    onSettled={() => setMessages(prev => prev.filter(m => m.id !== msg.id))}
+                  />
+                  <PassButton
+                    cardId={msg.id}
+                    name={typeof msg.metadata.contact_name === 'string' ? msg.metadata.contact_name : null}
+                    repName={callRepName}
+                    onPassed={() => setMessages(prev => prev.filter(m => m.id !== msg.id))}
+                  />
+                </div>
               )}
             </div>
           </div>

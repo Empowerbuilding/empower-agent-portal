@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 interface Props {
   /** The leads-to-call card this button belongs to */
@@ -11,6 +11,10 @@ interface Props {
   name?: string | null;
   /** Name of the signed-in rep, when that person can start calls from here */
   repName?: string | null;
+  /** Called when the call has started: the rep's own phone is ringing */
+  onStarted?: () => void;
+  /** Called when the button's rest after a started call is over */
+  onSettled?: () => void;
 }
 
 /** How long the button waits after starting a call before it will start another for the same lead */
@@ -22,18 +26,27 @@ const COOLDOWN_MS = 90_000;
  * (the same call the agents start with make_call.py). The lead is never dialed before the rep
  * answers.
  */
-export default function CallButton({ cardId, phone, name, repName }: Props) {
+export default function CallButton({ cardId, phone, name, repName, onStarted, onSettled }: Props) {
   const [starting, setStarting] = useState(false);
   const [cooling, setCooling] = useState(false);
   const [message, setMessage] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
 
   const firstName = (name || '').trim().split(/\s+/)[0] || 'this lead';
 
+  // The page's callback is read through a ref, so a page that re-renders does not restart the rest timer
+  const settledRef = useRef(onSettled);
+  useEffect(() => {
+    settledRef.current = onSettled;
+  }, [onSettled]);
+
   // After a call starts the button rests, so a second press cannot start a second call. The
   // server refuses a second call for the same card inside this time as well.
   useEffect(() => {
     if (!cooling) return;
-    const timer = setTimeout(() => setCooling(false), COOLDOWN_MS);
+    const timer = setTimeout(() => {
+      setCooling(false);
+      settledRef.current?.();
+    }, COOLDOWN_MS);
     return () => clearTimeout(timer);
   }, [cooling]);
 
@@ -59,6 +72,7 @@ export default function CallButton({ cardId, phone, name, repName }: Props) {
         return;
       }
       setCooling(true);
+      onStarted?.();
     } catch (err) {
       setMessage({ tone: 'error', text: err instanceof Error ? err.message : 'Could not reach the portal.' });
     } finally {
