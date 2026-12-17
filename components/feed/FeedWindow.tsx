@@ -8,19 +8,22 @@ import SearchModal from '@/components/chat/SearchModal';
 import { createClient } from '@/lib/supabase/client';
 import { PortalChannel, PortalMessage } from '@/lib/types';
 import Markdown from '@/components/ui/Markdown';
+import CallButton from '@/components/calls/CallButton';
 
 interface Props {
   channel: PortalChannel;
   initialMessages: PortalMessage[];
   orgId: string;
   initialMemberCount?: number;
+  /** Name of the signed-in rep when that person can start calls from a leads-to-call card */
+  callRepName?: string | null;
 }
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
-export default function FeedWindow({ channel, initialMessages, orgId, initialMemberCount }: Props) {
+export default function FeedWindow({ channel, initialMessages, orgId, initialMemberCount, callRepName = null }: Props) {
   const [messages, setMessages] = useState<PortalMessage[]>(initialMessages);
   const [deleteMode, setDeleteMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -161,6 +164,15 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
                 <span>{formatTime(msg.created_at)}</span>
               </div>
               <div className="feed-card-body"><Markdown content={msg.content} /></div>
+              {/* A leads-to-call card carries the button that starts the bridged call */}
+              {msg.metadata?.alert_type === 'lead_call' && (
+                <CallButton
+                  cardId={msg.id}
+                  phone={typeof msg.metadata.contact_phone === 'string' && msg.metadata.contact_phone ? msg.metadata.contact_phone : null}
+                  name={typeof msg.metadata.contact_name === 'string' ? msg.metadata.contact_name : null}
+                  repName={callRepName}
+                />
+              )}
             </div>
           </div>
         ))}

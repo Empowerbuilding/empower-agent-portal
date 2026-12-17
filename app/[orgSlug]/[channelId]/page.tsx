@@ -8,6 +8,7 @@ import FeedWindow from '@/components/feed/FeedWindow';
 import ApprovalWindow from '@/components/approval/ApprovalWindow';
 import SmsWindow from '@/components/sms/SmsWindow';
 import { PortalChannel } from '@/lib/types';
+import { repForEmail } from '@/lib/reps';
 
 export default async function ChannelPage({
   params,
@@ -99,7 +100,7 @@ export default async function ChannelPage({
   }
 
   if (ch.channel_type === 'feed') {
-    return <FeedWindow key={ch.id} channel={ch} initialMessages={messages ?? []} orgId={org.id} initialMemberCount={initialMemberCount} />;
+    return <FeedWindow key={ch.id} channel={ch} initialMessages={messages ?? []} orgId={org.id} initialMemberCount={initialMemberCount} callRepName={repForEmail(user.email)?.name ?? null} />;
   }
 
   if (ch.channel_type === 'approval') {
