@@ -37,6 +37,13 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
   const bottomRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const supabase = createClient();
+  // The leads-to-call cards on screen now; the check below asks which of them are still in this channel
+  const leadCardIds = useRef<string[]>([]);
+  useEffect(() => {
+    leadCardIds.current = messages.filter(m => m.metadata?.alert_type === 'lead_call').map(m => m.id);
+  }, [messages]);
+  // Timers that take a card off the page a moment after a text was sent from it
+  const leaving = useRef<number[]>([]);
   const { setToolbar } = useMobileToolbar();
   const [memberCount] = useState<number | null>(initialMemberCount ?? null);
 
@@ -85,6 +92,32 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
         }).subscribe();
     return () => { supabase.removeChannel(sub); };
   }, [channel.id]);
+
+  // The removal check takes leads-to-call cards out of the channel by moving them to another channel.
+  // That is a change to a message, and this feed is only told about new messages, so a page that stays
+  // open would keep showing them. Every half minute, drop the lead cards that are no longer in the channel.
+  const hasLeadCards = messages.some(m => m.metadata?.alert_type === 'lead_call');
+  useEffect(() => {
+    if (!hasLeadCards) return;
+    let stopped = false;
+    const dropMoved = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const { data, error } = await supabase.from('portal_messages').select('id, channel_id').in('id', leadCardIds.current);
+      if (stopped || error || !data) return;
+      const here = new Set(
+        data.filter((row: { id: string; channel_id: string }) => row.channel_id === channel.id).map((row: { id: string }) => row.id),
+      );
+      setMessages(prev => (
+        prev.some(m => m.metadata?.alert_type === 'lead_call' && !here.has(m.id))
+          ? prev.filter(m => m.metadata?.alert_type !== 'lead_call' || here.has(m.id))
+          : prev
+      ));
+    };
+    const timer = window.setInterval(dropMoved, 30_000);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [channel.id, hasLeadCards, supabase]);
+
+  useEffect(() => () => { leaving.current.forEach(id => window.clearTimeout(id)); }, []);
 
   function handleSelect(id: string, checked: boolean) {
     setSelected(prev => { const n = new Set(prev); checked ? n.add(id) : n.delete(id); return n; });
@@ -189,6 +222,10 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
                     name={typeof msg.metadata.contact_name === 'string' ? msg.metadata.contact_name : null}
                     repName={callRepName}
                     canText={canText}
+                    onSent={() => {
+                      // The rep sees "Text sent" for a moment; then the card leaves the page, as after a call or a pass
+                      leaving.current.push(window.setTimeout(() => setMessages(prev => prev.filter(m => m.id !== msg.id)), 2000));
+                    }}
                   />
                   <PassButton
                     cardId={msg.id}

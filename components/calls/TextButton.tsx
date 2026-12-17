@@ -128,7 +128,7 @@ export default function TextButton({ cardId, phone, name, repName, canText, onSe
         </div>
       ) : (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <button type="button" onClick={makeDraft} disabled={step === 'drafting'} className="text-button" style={{ ...buttonStyle, opacity: step === 'drafting' ? 0.7 : 1 }}>
+          <button type="button" onClick={makeDraft} disabled={step === 'drafting' || step === 'sent'} className="text-button" style={{ ...buttonStyle, opacity: step === 'drafting' ? 0.7 : 1 }}>
             {step === 'drafting' ? 'Drafting…' : `💬 Text ${firstName}`}
           </button>
           {step === 'sent' && (

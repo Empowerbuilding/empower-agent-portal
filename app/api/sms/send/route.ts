@@ -167,7 +167,11 @@ export async function POST(req: NextRequest) {
 
         if (cId) {
           const now = new Date().toISOString();
-          await crm.from('activities').insert({ contact_id: cId, activity_type: 'sms_sent', title: `SMS sent to ${to}`, description: body, created_at: now });
+          await crm.from('activities').insert({
+            contact_id: cId, activity_type: 'sms_sent', title: `SMS sent to ${to}`, description: body, created_at: now,
+            // Who sent it, so the CRM Call list and the leads-to-call list count this as a rep's text
+            metadata: { sent_by: userFlag || 'direct' },
+          });
           const patch: Record<string, any> = { last_contacted_at: now, last_contact_type: 'sms_sent' };
           if (repCrmUserId) patch.owner_id = repCrmUserId;
           await crm.from('contacts').update(patch).eq('id', cId);
