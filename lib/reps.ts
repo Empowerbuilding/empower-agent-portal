@@ -11,13 +11,15 @@ export interface Rep {
   phone: string;
   /** The rep's old chat channel id, still carried in the call state for the router */
   legacyChannel: string;
+  /** The rep's text inbox in the portal, where a text sent from a card is kept; null when they have none */
+  smsChannel: string | null;
 }
 
 /** Same three as automation/make_call.py in Vanessa's container; keep the two in step. */
 export const REPS: readonly Rep[] = [
-  { key: 'larry', name: 'Larry', phone: '+12105177267', legacyChannel: '1512639819984011444' },
-  { key: 'shannon', name: 'Shannon', phone: '+19363209218', legacyChannel: '1512639842297839616' },
-  { key: 'mitch', name: 'Mitch', phone: '+19362320546', legacyChannel: '1482178129354293340' },
+  { key: 'larry', name: 'Larry', phone: '+12105177267', legacyChannel: '1512639819984011444', smsChannel: 'barnhaus-vanessa-larry-sms' },
+  { key: 'shannon', name: 'Shannon', phone: '+19363209218', legacyChannel: '1512639842297839616', smsChannel: 'barnhaus-vanessa-shannon-sms' },
+  { key: 'mitch', name: 'Mitch', phone: '+19362320546', legacyChannel: '1482178129354293340', smsChannel: null },
 ];
 
 /** The rep whose phone this sign-in's email address belongs to, or null for anyone else. */
@@ -45,3 +47,6 @@ export const LEADS_ARCHIVE_CHANNEL = 'barnhaus-lead-alerts-archive';
 
 /** The note the Pass button writes on the lead's CRM record */
 export const PASS_NOTE = 'Call list: passed';
+
+/** The company the leads-to-call cards are for; its sales playbook is in the organisation's `sms_playbook` */
+export const LEADS_COMPANY = 'Barnhaus Steel Builders';

@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { outreachOf, type Outreach } from './leadCards';
 import { LEADS_TO_CALL_CHANNEL } from './reps';
 
 /**
@@ -24,7 +25,8 @@ export interface LeadCard {
   details: string;
   /** When the lead last acted; the job stamps it on the card so the list sorts by it */
   lastActedAt: string;
-  callRequested: { at?: string; by?: string } | null;
+  /** The call or text a rep most recently started from this card, when any */
+  outreach: Outreach | null;
 }
 
 interface CardRow {
@@ -67,7 +69,7 @@ export function readLeadCard(row: CardRow): LeadCard | null {
     why: whyLine.replace('**Why call:**', '').trim(),
     details,
     lastActedAt: row.created_at,
-    callRequested: (meta.call_requested as LeadCard['callRequested']) ?? null,
+    outreach: outreachOf(meta),
   };
 }
 

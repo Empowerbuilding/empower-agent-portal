@@ -100,7 +100,7 @@ export default async function ChannelPage({
   }
 
   if (ch.channel_type === 'feed') {
-    return <FeedWindow key={ch.id} channel={ch} initialMessages={messages ?? []} orgId={org.id} initialMemberCount={initialMemberCount} callRepName={repForEmail(user.email)?.name ?? null} />;
+    return <FeedWindow key={ch.id} channel={ch} initialMessages={messages ?? []} orgId={org.id} initialMemberCount={initialMemberCount} callRepName={repForEmail(user.email)?.name ?? null} canText={Boolean(repForEmail(user.email)?.smsChannel)} />;
   }
 
   if (ch.channel_type === 'approval') {

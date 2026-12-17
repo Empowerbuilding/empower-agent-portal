@@ -10,7 +10,8 @@ import { PortalChannel, PortalMessage } from '@/lib/types';
 import Markdown from '@/components/ui/Markdown';
 import CallButton from '@/components/calls/CallButton';
 import PassButton from '@/components/calls/PassButton';
-import { callPending, type CallRequest } from '@/lib/leadCards';
+import TextButton from '@/components/calls/TextButton';
+import { outreachOf, outreachPending } from '@/lib/leadCards';
 
 interface Props {
   channel: PortalChannel;
@@ -19,13 +20,15 @@ interface Props {
   initialMemberCount?: number;
   /** Name of the signed-in rep when that person can start calls from a leads-to-call card */
   callRepName?: string | null;
+  /** Whether the signed-in rep can text a lead from a card (they have a text inbox) */
+  canText?: boolean;
 }
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
-export default function FeedWindow({ channel, initialMessages, orgId, initialMemberCount, callRepName = null }: Props) {
+export default function FeedWindow({ channel, initialMessages, orgId, initialMemberCount, callRepName = null, canText = false }: Props) {
   const [messages, setMessages] = useState<PortalMessage[]>(initialMessages);
   const [deleteMode, setDeleteMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -101,7 +104,7 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
   // A card that a call was started from stays off until the hourly job has taken it out of the
   // channel. The rep who started the call still has it on screen while the button rests; it is then
   // taken out of this list below. Everyone who loads the channel again does not see it.
-  const shown = messages.filter(m => m.metadata?.alert_type !== 'lead_call' || !callPending(m.metadata.call_requested as CallRequest | undefined));
+  const shown = messages.filter(m => m.metadata?.alert_type !== 'lead_call' || !outreachPending(outreachOf(m.metadata)));
   const allSelected = selected.size === shown.length && shown.length > 0;
 
   return (
@@ -170,7 +173,7 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
                 <span>{formatTime(msg.created_at)}</span>
               </div>
               <div className="feed-card-body"><Markdown content={msg.content} /></div>
-              {/* A leads-to-call card carries the button that starts the bridged call, and Pass */}
+              {/* A leads-to-call card carries the buttons that start the bridged call, text the lead, and Pass */}
               {msg.metadata?.alert_type === 'lead_call' && (
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-start' }}>
                   <CallButton
@@ -179,6 +182,13 @@ export default function FeedWindow({ channel, initialMessages, orgId, initialMem
                     name={typeof msg.metadata.contact_name === 'string' ? msg.metadata.contact_name : null}
                     repName={callRepName}
                     onSettled={() => setMessages(prev => prev.filter(m => m.id !== msg.id))}
+                  />
+                  <TextButton
+                    cardId={msg.id}
+                    phone={typeof msg.metadata.contact_phone === 'string' && msg.metadata.contact_phone ? msg.metadata.contact_phone : null}
+                    name={typeof msg.metadata.contact_name === 'string' ? msg.metadata.contact_name : null}
+                    repName={callRepName}
+                    canText={canText}
                   />
                   <PassButton
                     cardId={msg.id}
