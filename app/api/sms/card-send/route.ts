@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient as createServiceClient } from '@supabase/supabase-js';
+import { createClient as createServiceClient, type SupabaseClient } from '@supabase/supabase-js';
 import { leadsCardRequest } from '@/lib/leadCardRequest';
 import { dialablePhone } from '@/lib/reps';
 import { BARNHAUS_LINE } from '@/lib/bridgeCall';
@@ -9,12 +9,33 @@ export const runtime = 'nodejs';
 /** The longest text a rep can send from a card */
 const MAX_CHARS = 600;
 
+/** Where a conversation with this lead is already kept among the organisation's text inboxes, or null. */
+async function conversationInbox(portal: SupabaseClient, orgId: string, phone: string): Promise<string | null> {
+  const { data: inboxes } = await portal
+    .from('portal_channels')
+    .select('id')
+    .eq('org_id', orgId)
+    .eq('channel_type', 'sms');
+  const ids = (inboxes ?? []).map(channel => channel.id as string);
+  if (!ids.length) return null;
+  const { data: last } = await portal
+    .from('portal_messages')
+    .select('channel_id')
+    .in('channel_id', ids)
+    .eq('metadata->>contact_phone', phone)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return (last?.channel_id as string | undefined) ?? null;
+}
+
 /**
  * POST { cardId, body } — send the text a rep read and approved for the lead on one leads-to-call card.
  *
- * The text goes from the Barnhaus line through Telnyx, is kept in the rep's text inbox in the
- * lead's conversation, and is written to the lead's CRM record as a text from this rep (so the
- * hourly job sees the lead as contacted). The card then leaves the call list and the channel.
+ * The text goes from the Barnhaus line through Telnyx, is kept in a text inbox in the lead's
+ * conversation (the rep's own, or where the lead's conversation already is), and is written to the
+ * lead's CRM record as a text from this rep (so the hourly job sees the lead as contacted). The
+ * card then leaves the call list and the channel.
  */
 export async function POST(req: NextRequest) {
   try {
@@ -27,9 +48,6 @@ export async function POST(req: NextRequest) {
     const phone = dialablePhone(ask.meta.contact_phone);
     if (!phone) {
       return NextResponse.json({ ok: false, error: 'This lead has no phone number that can be texted.' }, { status: 400 });
-    }
-    if (!ask.rep.smsChannel) {
-      return NextResponse.json({ ok: false, error: 'You have no text inbox on the portal yet, so texts cannot be sent from here.' }, { status: 403 });
     }
 
     const { data: org } = await ask.portal
@@ -72,26 +90,30 @@ export async function POST(req: NextRequest) {
     }
     const telnyxId = String(data?.data?.id ?? 'unknown');
 
-    // Keep the text in the rep's text inbox, in the conversation with this lead
-    await ask.portal.from('portal_messages').insert({
-      channel_id: ask.rep.smsChannel,
-      org_id: ask.orgId,
-      sender_type: 'system',
-      sender_name: ask.rep.name,
-      content: text,
-      processed: true,
-      metadata: {
-        approval_state: 'sent',
-        contact_id: ask.contactId,
-        contact_name: ask.leadName,
-        contact_phone: phone,
-        direction: 'outbound',
-        to: phone,
-        sent_by: ask.rep.key,
-        telnyx_id: telnyxId,
-        source: 'lead-alerts-text-button',
-      },
-    });
+    // Keep the text in a text inbox, in the conversation with this lead: the rep's own, or, for a
+    // rep without one, where the lead's conversation is already kept (when it is).
+    const inbox = ask.rep.smsChannel ?? (await conversationInbox(ask.portal, ask.orgId, phone));
+    if (inbox) {
+      await ask.portal.from('portal_messages').insert({
+        channel_id: inbox,
+        org_id: ask.orgId,
+        sender_type: 'system',
+        sender_name: ask.rep.name,
+        content: text,
+        processed: true,
+        metadata: {
+          approval_state: 'sent',
+          contact_id: ask.contactId,
+          contact_name: ask.leadName,
+          contact_phone: phone,
+          direction: 'outbound',
+          to: phone,
+          sent_by: ask.rep.key,
+          telnyx_id: telnyxId,
+          source: 'lead-alerts-text-button',
+        },
+      });
+    }
 
     // The lead's record: a text from this rep. The hourly job reads it as the rep reaching the lead.
     const now = new Date().toISOString();

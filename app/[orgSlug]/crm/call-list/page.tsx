@@ -48,7 +48,7 @@ export default async function CallListPage({ params }: { params: Promise<{ orgSl
         crmUrl={crmProxyUrl(orgSlug)}
         crmKey={CRM_PROXY_KEY}
         repName={repForEmail(user.email)?.name ?? null}
-        canText={Boolean(repForEmail(user.email)?.smsChannel)}
+        canText={repForEmail(user.email) !== null}
       />
     );
   }

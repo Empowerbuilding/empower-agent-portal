@@ -54,9 +54,6 @@ export async function POST(req: NextRequest) {
     if (!phone) {
       return NextResponse.json({ ok: false, error: 'This lead has no phone number that can be texted.' }, { status: 400 });
     }
-    if (!ask.rep.smsChannel) {
-      return NextResponse.json({ ok: false, error: 'You have no text inbox on the portal yet, so texts cannot be sent from here.' }, { status: 403 });
-    }
 
     const { data: org } = await ask.portal
       .from('organizations')
