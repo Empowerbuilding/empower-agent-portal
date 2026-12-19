@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient as createServiceClient } from '@supabase/supabase-js';
 import { leadsCardRequest } from '@/lib/leadCardRequest';
 import { dialablePhone, LEADS_COMPANY } from '@/lib/reps';
+import { readCardTexts, type TextActivity } from '@/lib/leadCardText';
 
 export const runtime = 'nodejs';
 
@@ -62,27 +63,22 @@ export async function POST(req: NextRequest) {
       .maybeSingle();
     const playbook = String(org?.sms_playbook ?? '');
 
-    // What the lead and we have texted so far, newest last (best effort: the card quotes the last text)
+    // What the lead and we have texted so far, newest last (best effort: the card quotes the last text).
+    // Our automatic line's texts are in the same thread as a rep's, so the draft knows what was already said.
     let thread = '';
+    let exchange: ReturnType<typeof readCardTexts> = [];
     if (org?.crm_supabase_url && org.crm_supabase_key) {
       try {
         const crm = createServiceClient(org.crm_supabase_url, org.crm_supabase_key, { auth: { persistSession: false } });
         const { data: texts } = await crm
           .from('activities')
-          .select('activity_type, description, metadata, created_at')
+          .select('activity_type, title, description, metadata, created_at')
           .eq('contact_id', ask.contactId)
           .in('activity_type', ['sms_received', 'sms_sent'])
           .order('created_at', { ascending: false })
           .limit(8);
-        thread = [...(texts ?? [])].reverse().map(a => {
-          const meta = (a.metadata ?? {}) as Record<string, unknown>;
-          const by = String(meta.sent_by ?? '').trim();
-          const who = a.activity_type === 'sms_received' ? 'The lead'
-            : meta.auto === true || meta.auto === 'true' ? 'Our automatic line'
-            : by ? by[0].toUpperCase() + by.slice(1) : 'We';
-          const words = String(a.description ?? '').replace(/\s+/g, ' ').slice(0, 300);
-          return `- ${who}: "${words}"`;
-        }).join('\n');
+        exchange = readCardTexts(texts as TextActivity[] | null);
+        thread = exchange.map(t => `- ${t.who === 'Automatic line' ? 'Our automatic line' : t.who}: "${t.text}"`).join('\n');
       } catch (err) {
         console.error('[sms/card-draft] text history could not be read:', err instanceof Error ? err.message : String(err));
       }
@@ -100,10 +96,13 @@ export async function POST(req: NextRequest) {
 Rules:
 - Write ONLY the message text: no labels, no quotes, no formatting, no emojis, no hashtags.
 - Under 300 characters. One or two short sentences are usually enough.
-- Start by saying who is texting: ${ask.rep.name}'s first name and the company, for example "Larry with ${LEADS_COMPANY}".
-- Build on what the lead asked or said in the notes below. If they asked a question, answer it first, and only with facts found in the playbook or the notes. If the answer is not there, have ${ask.rep.name} say they will follow up with the answer; never guess a price, a size, a plan or a date.
+- Read "Texts so far" first. What our side already said there was said to this lead.
+- When the lead has not written back yet, start by saying who is texting: ${ask.rep.name}'s first name and the company, for example "Larry with ${LEADS_COMPANY}".
+- When the lead has written back, this text continues that conversation. Do not introduce ${ask.rep.name} or the company again, and do not repeat anything our side already said. End with ${ask.rep.name}'s first name, like "— ${ask.rep.name.split(/\s+/)[0]}".
+- Never ask again for an answer our latest text already asked for. When the lead has not answered our latest text, ${ask.rep.name} can say they will call, and ask nothing.
+- Build on what the lead asked or said in the notes and in the texts. If they asked a question that is still open, answer it first, and only with facts found in the playbook or the notes. If the answer is not there, have ${ask.rep.name} say they will follow up with the answer; never guess a price, a size, a plan or a date.
 - End with a question or a clear next step, and ask for only one thing.
-- The playbook says when a consultation may be offered. Offer it in one sentence, and then do not also ask for a call. Do not offer it when the notes show no earlier text from us to this lead.
+- The playbook says when a consultation may be offered. Offer it in one sentence, and then do not also ask for a call. Do not offer it when the notes show no earlier text from us to this lead, and never offer it again when our side offered it in the texts so far.
 - Never write a web address. When the consultation is offered with its booking link, write ${BOOK_LINK} exactly where the link goes and nothing else in its place. No other link is ever put in a text.
 - Sound like a person texting: plain, warm and brief. No sales pressure and no buzzwords.
 - Never mention AI, automation or that this was drafted for ${ask.rep.name}.
@@ -174,7 +173,7 @@ ${playbook}` : ''}`;
       return NextResponse.json({ ok: false, error: 'No draft came back. Try again.' }, { status: 502 });
     }
 
-    return NextResponse.json({ ok: true, draft: draft.slice(0, 600), to: phone, name: ask.leadName });
+    return NextResponse.json({ ok: true, draft: draft.slice(0, 600), to: phone, name: ask.leadName, thread: exchange.slice(-6) });
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: `Could not draft the text: ${err instanceof Error ? err.message : String(err)}` },

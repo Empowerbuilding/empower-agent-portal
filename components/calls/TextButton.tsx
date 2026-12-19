@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import type { CardText } from '@/lib/leadCardText';
 
 interface Props {
   /** The leads-to-call card this button belongs to */
@@ -37,11 +38,14 @@ const buttonStyle: React.CSSProperties = {
 /**
  * "Text" on a leads-to-call card. One press has a draft written for this lead; the rep reads it,
  * can change it, and only a press on "Send text" sends it. The lead is never texted without that.
+ * The texts the lead and we already exchanged are shown above the draft, because our automatic
+ * line may be in the middle of that conversation (12/19).
  */
 export default function TextButton({ cardId, phone, name, repName, canText, onSent }: Props) {
   const [step, setStep] = useState<'idle' | 'drafting' | 'review' | 'sending' | 'sent'>('idle');
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [thread, setThread] = useState<CardText[]>([]);
 
   const firstName = (name || '').trim().split(/\s+/)[0] || 'this lead';
   const busy = step === 'drafting' || step === 'sending';
@@ -66,6 +70,7 @@ export default function TextButton({ cardId, phone, name, repName, canText, onSe
         return;
       }
       setText(String(data.draft ?? ''));
+      setThread(Array.isArray(data.thread) ? data.thread : []);
       setStep('review');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not reach the portal.');
@@ -104,6 +109,16 @@ export default function TextButton({ cardId, phone, name, repName, canText, onSe
       {reviewing ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: 10, border: '1px solid var(--border)', borderRadius: 8, background: 'var(--surface)', width: 'min(440px, 100%)' }}>
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>Text to {firstName} · {phone}</span>
+          {thread.length > 0 && (
+            <div aria-label="Texts so far with this lead" style={{ display: 'flex', flexDirection: 'column', gap: 3, padding: '8px 10px', background: 'var(--background)', border: '1px solid var(--border)', borderRadius: 6, maxHeight: 170, overflowY: 'auto' }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)' }}>Texts so far, oldest first</span>
+              {thread.map((item, i) => (
+                <span key={i} style={{ fontSize: 12, lineHeight: 1.45, color: 'var(--text)' }}>
+                  <strong>{item.who}:</strong> {item.text}
+                </span>
+              ))}
+            </div>
+          )}
           <textarea
             value={text}
             onChange={e => setText(e.target.value)}
@@ -116,7 +131,7 @@ export default function TextButton({ cardId, phone, name, repName, canText, onSe
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 12, color: 'var(--muted)' }}>{text.trim().length}/{MAX_CHARS}</span>
             <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" onClick={() => { setText(''); setStep('idle'); }} disabled={step === 'sending'} className="text-button" style={{ ...buttonStyle, background: 'none' }}>
+              <button type="button" onClick={() => { setText(''); setThread([]); setStep('idle'); }} disabled={step === 'sending'} className="text-button" style={{ ...buttonStyle, background: 'none' }}>
                 Discard
               </button>
               <button type="button" onClick={send} disabled={step === 'sending' || !text.trim()} className="text-button"
