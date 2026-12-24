@@ -34,7 +34,9 @@ function designOsFactory(rows: unknown[] | 'unreachable') {
           select() { return this; },
           order() {
             return {
-              async then(onFulfilled: (v: unknown) => unknown) {
+              // A plain thenable: awaiting it resolves with the rows, or rejects
+              // when "unreachable" is requested.
+              then(onFulfilled: (v: unknown) => unknown) {
                 if (rows === 'unreachable') throw new Error('Design OS unreachable');
                 return onFulfilled({ data: rows, error: null });
               },
