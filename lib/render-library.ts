@@ -745,6 +745,14 @@ export async function setMarketingReady(
   return { item: { ...item, ready: true } };
 }
 
+/** What the row of one item says about its post. Nulls when there is no row. */
+async function readPostedNote(admin: SupabaseClient, key: string): Promise<{ where: string | null; link: string | null }> {
+  const { data, error } = await admin.from(MARKS_TABLE).select('posted_where, posted_link').eq('item_key', key).maybeSingle();
+  if (error) throw new Error(error.message);
+  const row = data as { posted_where: string | null; posted_link: string | null } | null;
+  return { where: row?.posted_where ?? null, link: row?.posted_link ?? null };
+}
+
 /** The item of the gallery whose file is at this address — the address as the gallery writes it, or another writing of the same Cloudinary file. */
 export function findItemByUrl(items: LibraryItem[], url: string): LibraryItem | null {
   const wanted = (url ?? '').trim();
@@ -778,14 +786,21 @@ export async function setPosted(
 ): Promise<{ results: PostedResult[] }> {
   const results: PostedResult[] = urls.map((url) => ({ url, item: findItemByUrl(items, url) }));
   const found = [...new Map(results.filter((r) => r.item).map((r) => [dedupeKey(r.item!), r.item!] as const)).values()];
+  // What each marked file says about its post when the function returns.
+  const keptNotes = new Map<string, { where: string | null; link: string | null }>();
   for (const item of found) {
     const key = dedupeKey(item);
     if (posted) {
+      // A note given again replaces the old one. A mark without a note (the same file marked a
+      // second time, or a post with no link) keeps what was said before.
+      const before = note.where !== null && note.link !== null ? null : await readPostedNote(admin, key);
+      const kept = { where: note.where ?? before?.where ?? null, link: note.link ?? before?.link ?? null };
       const { error } = await admin.from(MARKS_TABLE).upsert(
-        { ...rowOf(item, by, now()), posted_at: now(), posted_by: by, posted_where: note.where, posted_link: note.link },
+        { ...rowOf(item, by, now()), posted_at: now(), posted_by: by, posted_where: kept.where, posted_link: kept.link },
         { onConflict: 'item_key' },
       );
       if (error) throw new Error(error.message);
+      keptNotes.set(dedupeKey(item), kept);
     } else {
       const { error: cleared } = await admin.from(MARKS_TABLE)
         .update({ posted_at: null, posted_by: null, posted_where: null, posted_link: null })
@@ -799,7 +814,7 @@ export async function setPosted(
   }
   return {
     results: results.map((r) => (r.item
-      ? { url: r.url, item: { ...r.item, posted: posted ? { at: now(), by, where: note.where, link: note.link } : null } }
+      ? { url: r.url, item: { ...r.item, posted: posted ? { at: now(), by, where: keptNotes.get(dedupeKey(r.item!))?.where ?? null, link: keptNotes.get(dedupeKey(r.item!))?.link ?? null } : null } }
       : r)),
   };
 }

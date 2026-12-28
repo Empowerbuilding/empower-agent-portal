@@ -388,7 +388,13 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
           };
         };
         return {
-          select() { return { data: [...markRows.values()].map(pick), error: null }; },
+          // Awaited as it is: every row. With `.eq(column, key).maybeSingle()`: that one row or null.
+          select() {
+            return {
+              data: [...markRows.values()].map(pick), error: null,
+              eq: (_column: string, key: string) => ({ maybeSingle: async () => ({ data: markRows.has(key) ? pick(markRows.get(key)!) : null, error: null }) }),
+            };
+          },
           async upsert(row: Record<string, unknown>, opts: { onConflict: string }) {
             assert.equal(opts.onConflict, 'item_key', 'the save is made on the column that has the unique rule');
             markWrites.push('upsert ' + row.item_key);
@@ -714,6 +720,17 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
       assert.equal(picRow.posted_link, 'https://www.facebook.com/posts/1');
       assert.equal(picRow.url, pic.url, 'the row keeps the address as the gallery writes it');
       assert.equal(picRow.ready_at, undefined, 'a post does not mark the item "Marketing ready"');
+
+      // Marked a second time without a note: the note of the first time stays.
+      const again = await setPosted(admin as never, first.items, [pic.url], true, 'Esry', { where: null, link: null });
+      assert.equal(again.results[0].item?.posted?.where, 'Barnhaus Facebook carousel, January 2', 'the note said before is kept');
+      assert.equal(again.results[0].item?.posted?.link, 'https://www.facebook.com/posts/1');
+      assert.equal(markRows.get(dedupeKey(pic))!.posted_where, 'Barnhaus Facebook carousel, January 2');
+      // A note given again replaces the old one.
+      await setPosted(admin as never, first.items, [pic.url], true, 'Esry', { where: 'IG story, January 3', link: null }, () => '2026-12-28T06:00:00Z');
+      assert.equal(markRows.get(dedupeKey(pic))!.posted_where, 'IG story, January 3');
+      assert.equal(markRows.get(dedupeKey(pic))!.posted_link, 'https://www.facebook.com/posts/1', 'a link not given again stays');
+      await setPosted(admin as never, first.items, [pic.url], true, 'Esry', { where: 'Barnhaus Facebook carousel, January 2', link: 'https://www.facebook.com/posts/1' }, () => '2026-12-28T05:00:00Z');
 
       const withPosted = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => cache.at + 1000);
       const picNow = withPosted.items.find((i) => i.id === pic.id)!;
