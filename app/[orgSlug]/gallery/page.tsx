@@ -15,6 +15,9 @@ import ImageLightbox from '@/components/ui/ImageLightbox';
 // So the page is one list with two choices, and no review statuses:
 //   Marketing ready — only what was marked; each item says whether it was already used in a post;
 //   All renders     — the whole gallery of every account, with the button that marks an item.
+// Items that go together in one post (a carousel) are put in a group: select them in the order
+// of the post and press "Group as one post" (Mitch, 2026-12-27, 11:18 PM). Esry keeps a group
+// together as one post and follows that order.
 // Mitchell and Michael have both and mark the items. Anybody else signed in to an organization
 // with the gallery sees "Marketing ready" only (the server gives them nothing else).
 // The list comes from /api/renders/library (lib/render-library.ts).
@@ -22,6 +25,9 @@ import ImageLightbox from '@/components/ui/ImageLightbox';
 type LibraryKind = 'picture' | 'video' | 'concept_card';
 type LibrarySource = { ok: boolean; count: number; rows?: number; error?: string };
 type LibraryPosted = { at: string; by: string; where: string | null; link: string | null };
+// The items that go together in one post (a carousel), and this item's place in it.
+type LibraryGroup = { id: string; name: string; order: number | null; size: number };
+type GroupSummary = { group_id: string; group_name: string; size: number; posted_size: number; ready_size: number };
 type LibraryRow = {
   id: string;
   kind: LibraryKind;
@@ -35,6 +41,7 @@ type LibraryRow = {
   favorite: boolean;
   ready: boolean;
   posted: LibraryPosted | null;
+  group: LibraryGroup | null;
   created_at: string;
 };
 type LibraryCounts = Record<LibraryKind, number> & { total: number };
@@ -45,6 +52,7 @@ type LibraryReply = {
   // Of the items marked "Marketing ready", by kind; and how many of those were used in a post.
   ready_counts: LibraryCounts;
   posted_count: number;
+  groups: GroupSummary[];
   sources: Record<string, LibrarySource>;
   total: number;
   items: LibraryRow[];
@@ -90,6 +98,13 @@ export default function GalleryPage() {
   const [allCounts, setAllCounts] = useState<LibraryCounts | null>(null);
   const [allReadyCounts, setAllReadyCounts] = useState<LibraryCounts | null>(null);
   const [postedCount, setPostedCount] = useState(0);
+  const [groups, setGroups] = useState<GroupSummary[]>([]);
+  // The items picked for a new group, in the order they were picked (the order of the post).
+  const [selected, setSelected] = useState<string[]>([]);
+  const [groupName, setGroupName] = useState('');
+  const [savingGroup, setSavingGroup] = useState(false);
+  // When one group is shown: its id. The name is read from the list.
+  const [groupFilter, setGroupFilter] = useState<string | null>(null);
   const [allSources, setAllSources] = useState<LibraryReply['sources'] | null>(null);
   const [allError, setAllError] = useState<string | null>(null);
   const [marking, setMarking] = useState<string | null>(null);
@@ -132,7 +147,7 @@ export default function GalleryPage() {
     try {
       const offset = append ? shown : 0;
       const limit = append ? ALL_PAGE : Math.min(2000, Math.max(ALL_PAGE, shown));
-      const r = await fetch(`/api/renders/library?orgId=${orgId}&limit=${limit}&offset=${offset}${allKind !== 'all' ? `&kind=${allKind}` : ''}${tab === 'ready' ? '&ready=1' : ''}`);
+      const r = await fetch(`/api/renders/library?orgId=${orgId}&limit=${limit}&offset=${offset}${allKind !== 'all' ? `&kind=${allKind}` : ''}${tab === 'ready' ? '&ready=1' : ''}${groupFilter ? `&group_id=${encodeURIComponent(groupFilter)}` : ''}`);
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.error || `The gallery answered ${r.status}`);
       if (seq !== loadSeqRef.current) return;
@@ -142,6 +157,9 @@ export default function GalleryPage() {
       setAllCounts(reply.counts);
       setAllReadyCounts(reply.ready_counts);
       setPostedCount(reply.posted_count);
+      setGroups(reply.groups);
+      // A group that is gone (ended, or its last item taken out) is not shown any more.
+      if (groupFilter && !reply.groups.some((g) => g.group_id === groupFilter)) setGroupFilter(null);
       setAllSources(reply.sources);
       setAllError(null);
     } catch (e: unknown) {
@@ -150,7 +168,7 @@ export default function GalleryPage() {
     } finally {
       if (seq === loadSeqRef.current) setAllRendersLoading(false);
     }
-  }, [orgId, allKind, tab]);
+  }, [orgId, allKind, tab, groupFilter]);
 
   const loadSeqRef = useRef(0);
 
@@ -159,13 +177,13 @@ export default function GalleryPage() {
   const lastChoice = useRef<string>('');
   useEffect(() => {
     if (!orgId || !currentUser) return;
-    const choice = `${tab}/${allKind}`;
+    const choice = `${tab}/${allKind}/${groupFilter ?? ''}`;
     const changed = lastChoice.current !== choice;
     lastChoice.current = choice;
     if (changed) setAllRenders([]);
     loadAllRenders(loadedOnce.current && !changed);
     loadedOnce.current = true;
-  }, [orgId, currentUser, allKind, tab, loadAllRenders]);
+  }, [orgId, currentUser, allKind, tab, groupFilter, loadAllRenders]);
 
   // Mark one item "Marketing ready", or take the mark back. The button changes at once; if the
   // mark was not saved it changes back and says so.
@@ -192,6 +210,48 @@ export default function GalleryPage() {
       setMarking(null);
     }
   };
+
+  const groupAction = async (body: Record<string, unknown>, done: string) => {
+    if (!orgId) return false;
+    try {
+      const res = await fetch('/api/renders/group', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, orgId }),
+      });
+      const d = await res.json().catch(() => null);
+      if (!res.ok || !d?.ok) throw new Error(d?.error || d?.detail || `The gallery answered ${res.status}`);
+      showToast(done);
+      loadAllRenders(true);
+      return true;
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : 'The group could not be saved', false);
+      return false;
+    }
+  };
+
+  // The picked items become one group, in the order they were picked.
+  const makeGroup = async () => {
+    const name = groupName.trim();
+    if (!name) { showToast('Give the group a name first', false); return; }
+    setSavingGroup(true);
+    try {
+      if (await groupAction({ ids: selected, name }, `📎 Grouped as one post: ${name}`)) {
+        setSelected([]);
+        setGroupName('');
+      }
+    } finally {
+      setSavingGroup(false);
+    }
+  };
+  const renameGroup = async (g: LibraryGroup) => {
+    const name = window.prompt('New name for this group', g.name)?.trim();
+    if (!name || name === g.name) return;
+    await groupAction({ group_id: g.id, name }, `Group renamed: ${name}`);
+  };
+  const leaveGroup = (r: LibraryRow) => groupAction({ group_id: r.group!.id, id: r.id }, 'Removed from its group');
+
+  const toggleSelected = (id: string) => setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
 
   // Live updates: poll every 30s while visible, and refetch when the page is seen again.
   useEffect(() => {
@@ -231,6 +291,7 @@ export default function GalleryPage() {
 
   const chipCounts = tab === 'ready' ? allReadyCounts : allCounts;
   const readyTotal = allReadyCounts?.total ?? 0;
+  const groupShown = groupFilter ? allRenders.find((i) => i.group?.id === groupFilter)?.group ?? null : null;
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', background: 'var(--bg)', minHeight: 0, overflow: 'hidden' }}>
@@ -286,6 +347,13 @@ export default function GalleryPage() {
               : postedCount === 0
                 ? `${readyTotal.toLocaleString('en-US')} marked, none used in a post yet.`
                 : `${readyTotal.toLocaleString('en-US')} marked, ${(readyTotal - postedCount).toLocaleString('en-US')} not used in a post yet, ${postedCount.toLocaleString('en-US')} posted.`}
+            {groups.length > 0 ? ` ${groups.length.toLocaleString('en-US')} group${groups.length === 1 ? '' : 's'}.` : ''}
+          </div>
+        )}
+        {groupShown && (
+          <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span>Showing one group: <strong style={{ color: 'var(--text)' }}>{groupShown.name}</strong> ({groupShown.size} items, first slide first)</span>
+            <button onClick={() => setGroupFilter(null)} style={{ background: 'none', border: '1px solid var(--border)', color: 'var(--accent)', padding: '2px 10px', borderRadius: 6, fontSize: 12, cursor: 'pointer' }}>Show everything</button>
           </div>
         )}
 
@@ -330,6 +398,16 @@ export default function GalleryPage() {
                         : <img src={r.url} alt={r.title || 'render'} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
                       {isVideo && <div style={{ position: 'absolute', top: 5, left: 5, background: 'rgba(0,0,0,0.6)', color: '#fff', fontSize: 10, padding: '2px 6px', borderRadius: 6 }}>▶ Video</div>}
                       {!isVideo && r.kind === 'concept_card' && <div style={{ position: 'absolute', bottom: 5, left: 5, background: 'rgba(0,0,0,0.6)', color: '#fff', fontSize: 10, padding: '2px 6px', borderRadius: 6 }}>Concept card</div>}
+                      {/* Top left, for those who mark: pick the item for a group. */}
+                      {canMark && (
+                        <label
+                          title={selected.includes(r.id) ? `Picked ${selected.indexOf(r.id) + 1}${selected.length === 1 ? '' : ` of ${selected.length}`} for a new group` : 'Pick it for a new group'}
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ position: 'absolute', top: 5, left: isVideo ? 32 : 5, width: 20, height: 20, borderRadius: 5, background: 'rgba(0,0,0,0.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                        >
+                          <input type="checkbox" checked={selected.includes(r.id)} onChange={() => toggleSelected(r.id)} style={{ width: 15, height: 15, cursor: 'pointer', accentColor: 'var(--accent)' }} />
+                        </label>
+                      )}
                       {/* Top right: used in a post, or marked. */}
                       <div style={{ position: 'absolute', top: 5, right: 5, display: 'flex', gap: 4 }}>
                         {r.posted && (
@@ -349,6 +427,27 @@ export default function GalleryPage() {
                       {r.type && r.kind === 'picture' && <div style={{ fontSize: 10, color: 'var(--muted)', opacity: 0.7 }}>{r.type}</div>}
                       {r.title && r.title !== 'Concept card' && (
                         <div title={r.title} style={{ fontSize: 10, color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: 0.7 }}>{r.title}</div>
+                      )}
+                      {r.group && (
+                        <div style={{ fontSize: 10, color: 'var(--text)', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <span>📎</span>
+                          <button
+                            onClick={() => setGroupFilter(r.group!.id)}
+                            title="Show this group alone, first slide first"
+                            style={{ background: 'none', border: 'none', padding: 0, color: 'var(--text)', fontSize: 10, fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}
+                          >
+                            {r.group.name}
+                          </button>
+                          {canMark && (
+                            <button onClick={() => renameGroup(r.group!)} title="Rename the group" style={{ background: 'none', border: 'none', padding: 0, color: 'var(--muted)', fontSize: 10, cursor: 'pointer' }}>rename</button>
+                          )}
+                          <span style={{ color: 'var(--muted)' }}>
+                            · slide {r.group.order ?? '–'} of {r.group.size}
+                          </span>
+                          {canMark && (
+                            <button onClick={() => leaveGroup(r)} title="Take this item out of the group" style={{ background: 'none', border: 'none', padding: 0, color: 'var(--muted)', fontSize: 11, cursor: 'pointer' }}>✕</button>
+                          )}
+                        </div>
                       )}
                       {r.posted && (
                         <div style={{ fontSize: 10, color: '#4c8bf0' }}>
@@ -391,6 +490,27 @@ export default function GalleryPage() {
           </>
         )}
       </div>
+
+      {/* The picked items, in the order they were picked */}
+      {canMark && selected.length > 0 && (
+        <div style={{ position: 'sticky', bottom: 0, flexShrink: 0, padding: '10px 16px', borderTop: '1px solid var(--border)', background: 'var(--surface)', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', boxShadow: '0 -4px 12px rgba(0,0,0,0.25)' }}>
+          <span style={{ fontSize: 12, color: 'var(--text)', fontWeight: 600 }}>{selected.length} picked{selected.length === 1 ? '' : ', in the order of the post'}</span>
+          <input
+            value={groupName}
+            onChange={e => setGroupName(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') makeGroup(); }}
+            placeholder="Name of the post, e.g. Boerne Hilltop"
+            maxLength={80}
+            style={{ flex: 1, minWidth: 180, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)', padding: '7px 10px', fontSize: 13 }}
+          />
+          <button onClick={makeGroup} disabled={savingGroup} style={{ background: '#4c8bf0', border: 'none', color: '#fff', padding: '7px 14px', borderRadius: 7, fontSize: 12, cursor: savingGroup ? 'wait' : 'pointer', fontWeight: 600 }}>
+            📎 Group as one post
+          </button>
+          <button onClick={() => { setSelected([]); setGroupName(''); }} style={{ background: 'none', border: '1px solid var(--border)', color: 'var(--muted)', padding: '7px 12px', borderRadius: 7, fontSize: 12, cursor: 'pointer' }}>
+            Clear
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -15,7 +15,7 @@
 // The functions below take their data as arguments, so scripts/test-render-library.ts can check
 // them without a network.
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 export type LibraryKind = 'picture' | 'video' | 'concept_card';
@@ -42,7 +42,19 @@ export interface LibraryItem {
   ready: boolean;
   /** Used in a post (when, by whom, where), so it is not used again. Null when it was not. */
   posted: PostedInfo | null;
+  /** The group it belongs to: the items that go together in one post (a carousel). */
+  group: GroupInfo | null;
   created_at: string;
+}
+
+/** The group an item belongs to, and its place in the post. */
+export interface GroupInfo {
+  id: string;
+  name: string;
+  /** 1 for the first slide, and so on. */
+  order: number | null;
+  /** How many items the group holds. */
+  size: number;
 }
 
 export interface RenderRow {
@@ -82,6 +94,17 @@ export interface LibraryFilters {
   ready?: boolean;
   /** Only what was used in a post (true), or only what was not (false). */
   posted?: boolean;
+  /** Only the items of this group, in the order of the post. */
+  groupId?: string;
+  /** Only items that belong to a group (true), or only items that stand alone (false). */
+  grouped?: boolean;
+}
+
+/** The list in the order it is shown: newest first; for one group, in the order of the post. */
+export function sortLibrary(items: LibraryItem[], f: LibraryFilters): LibraryItem[] {
+  const sorted = filterLibrary(items, f);
+  if (!f.groupId) return sorted;
+  return [...sorted].sort((a, b) => (a.group?.order ?? Number.MAX_SAFE_INTEGER) - (b.group?.order ?? Number.MAX_SAFE_INTEGER));
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -132,6 +155,7 @@ export function itemFromRender(row: RenderRow, nameById: Record<string, string> 
     favorite: row.is_favorited === true,
     ready: false,
     posted: null,
+    group: null,
     created_at: row.created_at,
   };
 }
@@ -158,6 +182,7 @@ export function itemFromCloudinaryVideo(res: CloudResource): LibraryItem {
     favorite: false,
     ready: false,
     posted: null,
+    group: null,
     created_at: res.created_at,
   };
 }
@@ -175,6 +200,7 @@ export function itemFromCloudinaryCard(res: CloudResource): LibraryItem {
     favorite: false,
     ready: false,
     posted: null,
+    group: null,
     created_at: res.created_at,
   };
 }
@@ -212,7 +238,8 @@ export function catalogCards(folders: CatalogFolder[], publicBase: string): Libr
       prompt: null,
       favorite: false,
       ready: false,
-    posted: null,
+      posted: null,
+      group: null,
       created_at: best.updated_at,
     });
   }
@@ -306,6 +333,9 @@ export function filterLibrary(items: LibraryItem[], f: LibraryFilters): LibraryI
     if (f.ready === false && item.ready) return false;
     if (f.posted === true && !item.posted) return false;
     if (f.posted === false && item.posted) return false;
+    if (f.groupId && item.group?.id !== f.groupId) return false;
+    if (f.grouped === true && !item.group) return false;
+    if (f.grouped === false && item.group) return false;
     if (q && !`${item.title} ${item.prompt ?? ''} ${item.account}`.toLowerCase().includes(q)) return false;
     return true;
   });
@@ -652,6 +682,7 @@ export interface PostedInfo {
 
 export interface GalleryMark {
   item_key: string;
+  item_id: string | null;
   url: string;
   marked_by: string | null;
   marked_at: string | null;
@@ -660,10 +691,13 @@ export interface GalleryMark {
   posted_by: string | null;
   posted_where: string | null;
   posted_link: string | null;
+  group_id: string | null;
+  group_name: string | null;
+  slide_order: number | null;
 }
 
 const MARKS_TABLE = 'render_marketing_ready';
-const MARK_COLUMNS = 'item_key, url, marked_by, marked_at, ready_at, posted_at, posted_by, posted_where, posted_link';
+const MARK_COLUMNS = 'item_key, item_id, url, marked_by, marked_at, ready_at, posted_at, posted_by, posted_where, posted_link, group_id, group_name, slide_order';
 
 /** Every row of the table. Throws when it cannot be read — the caller tells the list so. */
 export async function readGalleryMarks(admin: SupabaseClient): Promise<GalleryMark[]> {
@@ -683,6 +717,9 @@ export function isReadyMark(mark: Pick<GalleryMark, 'ready_at' | 'posted_at'>): 
 /** A copy of the list with each item's marks on it. The list given is not changed (it may be the kept one). */
 export function applyGalleryMarks(items: LibraryItem[], marks: GalleryMark[]): LibraryItem[] {
   const byKey = new Map(marks.map((m) => [m.item_key, m] as const));
+  // How many items each group holds.
+  const sizes = new Map<string, number>();
+  for (const m of marks) if (m.group_id) sizes.set(m.group_id, (sizes.get(m.group_id) ?? 0) + 1);
   return items.map((item) => {
     const mark = byKey.get(dedupeKey(item));
     if (!mark) return item;
@@ -690,7 +727,10 @@ export function applyGalleryMarks(items: LibraryItem[], marks: GalleryMark[]): L
     const posted: PostedInfo | null = mark.posted_at
       ? { at: mark.posted_at, by: mark.posted_by ?? '', where: mark.posted_where ?? null, link: mark.posted_link ?? null }
       : null;
-    return ready === item.ready && !posted ? item : { ...item, ready, posted };
+    const group: GroupInfo | null = mark.group_id
+      ? { id: mark.group_id, name: mark.group_name ?? '', order: mark.slide_order, size: sizes.get(mark.group_id) ?? 1 }
+      : null;
+    return ready === item.ready && !posted && !group ? item : { ...item, ready, posted, group };
   });
 }
 
@@ -712,9 +752,35 @@ function rowOf(item: LibraryItem, by: string, now: string): Record<string, unkno
 }
 
 /**
+ * The rows of one group with their places in the post, first slide first. A place not given
+ * (null) comes last, in the order the rows were made.
+ */
+export function groupMembers(marks: GalleryMark[], groupId: string): GalleryMark[] {
+  return marks
+    .filter((m) => m.group_id === groupId)
+    .sort((a, b) => (a.slide_order ?? Number.MAX_SAFE_INTEGER) - (b.slide_order ?? Number.MAX_SAFE_INTEGER) || (a.marked_at ?? '').localeCompare(b.marked_at ?? ''));
+}
+
+/** Writes the places 1..N of a group's rows as they are ordered now. Returns how many places were written. */
+async function numberSlides(admin: SupabaseClient, marks: GalleryMark[], groupId: string): Promise<number> {
+  let written = 0;
+  const members = groupMembers(marks, groupId);
+  for (let i = 0; i < members.length; i++) {
+    if (members[i].slide_order === i + 1) continue;
+    const { error } = await admin.from(MARKS_TABLE).update({ slide_order: i + 1 }).eq('item_key', members[i].item_key);
+    if (error) throw new Error(error.message);
+    written += 1;
+  }
+  return written;
+}
+
+const NO_GROUP = { group_id: null, group_name: null, slide_order: null };
+
+/**
  * Marks one item of the gallery "Marketing ready", or takes the mark back. The item is looked up
  * in the gallery by its id, so a mark always belongs to a file that is in the gallery. Null when
- * no item has that id. Taking the mark back leaves a post that was made with the item.
+ * no item has that id. Taking the mark back leaves a post that was made with the item, and takes
+ * the item out of a group it was in (a group is a set of items that go together in one post).
  */
 export async function setMarketingReady(
   admin: SupabaseClient,
@@ -728,12 +794,17 @@ export async function setMarketingReady(
   if (!item) return { item: null };
   const key = dedupeKey(item);
   if (!ready) {
+    // The group the item is in, read before the row changes, so its places can be closed up.
+    const { data: rowNow, error: readError } = await admin.from(MARKS_TABLE).select('group_id').eq('item_key', key).maybeSingle();
+    if (readError) throw new Error(readError.message);
+    const groupId = (rowNow as { group_id: string | null } | null)?.group_id ?? null;
     // A row that says nothing about a post has nothing left to say: it goes.
     const { error: gone } = await admin.from(MARKS_TABLE).delete().eq('item_key', key).is('posted_at', null);
     if (gone) throw new Error(gone.message);
-    const { error } = await admin.from(MARKS_TABLE).update({ ready_at: null }).eq('item_key', key);
+    const { error } = await admin.from(MARKS_TABLE).update({ ready_at: null, ...NO_GROUP }).eq('item_key', key);
     if (error) throw new Error(error.message);
-    return { item: { ...item, ready: false } };
+    if (groupId) await numberSlides(admin, await readGalleryMarks(admin), groupId);
+    return { item: { ...item, ready: false, group: null } };
   }
   // The table has its unique rule on item_key (unlike render_gallery.image_url, where the old
   // button failed on 2026-12-27), so saving again only moves the mark.
@@ -774,6 +845,10 @@ export interface PostedResult {
  * Marks items of the gallery "Posted" (used in a post), or takes that back, each found by the
  * address of its file. An address that is not in the gallery is returned with a null item and
  * changes nothing.
+ *
+ * A group is one post: when a file of a group is marked, every item of that group is marked with
+ * it, and when the mark is taken from one of them it is taken from all. Nothing in a group that
+ * was used is left to be pulled again.
  */
 export async function setPosted(
   admin: SupabaseClient,
@@ -783,9 +858,15 @@ export async function setPosted(
   by: string,
   note: { where: string | null; link: string | null },
   now: () => string = () => new Date().toISOString(),
-): Promise<{ results: PostedResult[] }> {
+): Promise<{ results: PostedResult[]; alsoMarked: { item_id: string; group_id: string | null; group_name: string | null }[] }> {
   const results: PostedResult[] = urls.map((url) => ({ url, item: findItemByUrl(items, url) }));
-  const found = [...new Map(results.filter((r) => r.item).map((r) => [dedupeKey(r.item!), r.item!] as const)).values()];
+  const asked = [...new Map(results.filter((r) => r.item).map((r) => [dedupeKey(r.item!), r.item!] as const)).values()];
+  // The groups of the files asked for: the rest of each group is marked with it.
+  const groupIds = [...new Set(asked.map((i) => i.group?.id).filter((g): g is string => !!g))];
+  const found = [...new Map([
+    ...asked,
+    ...items.filter((i) => i.group && groupIds.includes(i.group.id)),
+  ].map((i) => [dedupeKey(i), i] as const)).values()];
   // What each marked file says about its post when the function returns.
   const keptNotes = new Map<string, { where: string | null; link: string | null }>();
   for (const item of found) {
@@ -816,6 +897,8 @@ export async function setPosted(
     results: results.map((r) => (r.item
       ? { url: r.url, item: { ...r.item, posted: posted ? { at: now(), by, where: keptNotes.get(dedupeKey(r.item!))?.where ?? null, link: keptNotes.get(dedupeKey(r.item!))?.link ?? null } : null } }
       : r)),
+    // The items marked besides the ones asked for: the other slides of their groups.
+    alsoMarked: found.filter((i) => !asked.some((a) => dedupeKey(a) === dedupeKey(i))).map((i) => ({ item_id: i.id, group_id: i.group?.id ?? null, group_name: i.group?.name ?? null })),
   };
 }
 
@@ -846,9 +929,10 @@ export function parseReadyRequest(body: unknown): ReadyRequest | null {
 }
 
 export interface PostedRequest {
-  /** The addresses of the files (as the gallery writes them), or one item's id. */
+  /** The addresses of the files (as the gallery writes them), one item's id, or a whole group. */
   urls: string[];
   id: string | null;
+  groupId: string | null;
   posted: boolean;
   /** In which post or queue it was used, in a few words. */
   where: string | null;
@@ -872,6 +956,7 @@ export function parsePostedRequest(body: unknown): PostedRequest | null {
   if (typeof b.posted !== 'boolean') return null;
   const orgId = typeof b.orgId === 'string' && b.orgId.trim() ? b.orgId.trim().slice(0, 80) : null;
   const id = typeof b.id === 'string' && b.id.trim() ? b.id.trim().slice(0, 200) : null;
+  const groupId = typeof b.group_id === 'string' && b.group_id.trim() ? b.group_id.trim().slice(0, 80) : null;
   const urls: string[] = [];
   if (Array.isArray(b.urls)) {
     if (b.urls.length < 1 || b.urls.length > POSTED_MAX_URLS) return null;
@@ -882,7 +967,9 @@ export function parsePostedRequest(body: unknown): PostedRequest | null {
       urls.push(t);
     }
   }
-  if (!id && urls.length === 0) return null;
+  if (!id && !groupId && urls.length === 0) return null;
+  // A group is one thing; addresses beside it would be a second.
+  if (groupId && urls.length > 0) return null;
   let link: string | null = null;
   if (b.link !== undefined && b.link !== null) {
     if (typeof b.link !== 'string') return null;
@@ -897,7 +984,7 @@ export function parsePostedRequest(body: unknown): PostedRequest | null {
     if (typeof b.where !== 'string') return null;
     where = shortText(b.where, 200);
   }
-  return { urls, id, posted: b.posted, where, link, orgId };
+  return { urls, id, groupId, posted: b.posted, where, link, orgId };
 }
 
 /** May a request that says it comes from `origin` change the marks? Only the portal's own address;
@@ -913,4 +1000,235 @@ export function parseFlag(raw: string | null): boolean | undefined {
   if (raw === '1' || raw === 'true') return true;
   if (raw === '0' || raw === 'false') return false;
   return undefined;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Groups — the items that go together in one post (a carousel).
+//
+// Mitch, 2026-12-27, 11:18 PM: "we need to be able to gourp marketing ready content togethewr so
+// you know to use that group for one post. bc liek mcihael said alot of times its be a carusel.
+// dont want you brekaing them up between psots". Esry keeps a group together as one post.
+//
+// A group has no table of its own: it is the rows of render_marketing_ready that carry one
+// group_id. Each carries the name of the group and its place in the post (slide_order).
+// An item is in one group at most, and an item of a group is marked "Marketing ready".
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** At most this many items in one group: a carousel holds ten, with room for a story. */
+export const GROUP_MAX_ITEMS = 50;
+export const GROUP_NAME_MAX = 80;
+
+function cleanIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > GROUP_MAX_ITEMS) return null;
+  const out: string[] = [];
+  for (const v of value) {
+    if (typeof v !== 'string') return null;
+    const t = v.trim();
+    if (!t || t.length > 200) return null;
+    out.push(t);
+  }
+  return out;
+}
+
+function cleanName(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, GROUP_NAME_MAX) : null;
+}
+
+function cleanId(value: unknown, max = 80): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null;
+}
+
+export type GroupRequest =
+  /** A new group made of these items, in this order. */
+  | { type: 'create'; ids: string[]; name: string; orgId: string }
+  /** The group becomes exactly these items, in this order. */
+  | { type: 'members'; groupId: string; ids: string[]; orgId: string }
+  | { type: 'rename'; groupId: string; name: string; orgId: string }
+  | { type: 'remove'; groupId: string; id: string; orgId: string }
+  | { type: 'dissolve'; groupId: string; orgId: string };
+
+/**
+ * The body of a request about groups, each saying one thing:
+ *   `{ ids: [...], name }`                  a new group;
+ *   `{ group_id, ids: [...] }`              what the group holds, in this order;
+ *   `{ group_id, name }`                    a new name;
+ *   `{ group_id, id }`                      this item leaves the group;
+ *   `{ group_id, dissolve: true }`          the group ends (its items stay marked).
+ * All from somebody signed in, so `orgId` is part of each. Null when the body says nothing
+ * well formed, or says two things at once.
+ */
+export function parseGroupRequest(body: unknown): GroupRequest | null {
+  if (!body || typeof body !== 'object') return null;
+  const b = body as Record<string, unknown>;
+  const orgId = cleanId(b.orgId);
+  if (!orgId) return null;
+  const groupId = cleanId(b.group_id);
+  const hasIds = b.ids !== undefined;
+  const hasName = b.name !== undefined;
+  const hasId = b.id !== undefined;
+  const dissolve = b.dissolve === true;
+  const g = !!groupId;
+  // Exactly one of the five things is asked for.
+  const wants = [hasIds && hasName && !g, hasIds && g && !hasName && !hasId && !dissolve, hasName && g && !hasIds && !hasId && !dissolve, hasId && g && !hasIds && !hasName && !dissolve, dissolve && g && !hasIds && !hasName && !hasId];
+  if (wants.filter(Boolean).length !== 1) return null;
+
+  if (!groupId) {
+    const ids = cleanIds(b.ids);
+    const name = cleanName(b.name);
+    return ids && name ? { type: 'create', ids, name, orgId } : null;
+  }
+  if (dissolve) return { type: 'dissolve', groupId, orgId };
+  if (hasName) {
+    const name = cleanName(b.name);
+    return name ? { type: 'rename', groupId, name, orgId } : null;
+  }
+  if (hasId) {
+    const id = cleanId(b.id, 200);
+    return id ? { type: 'remove', groupId, id, orgId } : null;
+  }
+  const ids = cleanIds(b.ids);
+  return ids ? { type: 'members', groupId, ids, orgId } : null;
+}
+
+/** The items with these ids, in the order given and once each; and the ids that are not in the gallery. */
+function resolveIds(items: LibraryItem[], ids: string[]): { items: LibraryItem[]; unknown: string[] } {
+  const out: LibraryItem[] = [];
+  const unknown: string[] = [];
+  for (const id of ids) {
+    const item = items.find((i) => i.id === id);
+    if (!item) { unknown.push(id); continue; }
+    if (!out.includes(item)) out.push(item);
+  }
+  return { items: out, unknown };
+}
+
+/** Writes an item into a group at one place, and marks it ready when it was not. */
+async function placeInGroup(admin: SupabaseClient, item: LibraryItem, marks: GalleryMark[], groupId: string, name: string, place: number, by: string, now: () => string): Promise<void> {
+  const have = marks.find((m) => m.item_key === dedupeKey(item));
+  const { error } = await admin.from(MARKS_TABLE).upsert({
+    ...rowOf(item, by, now()),
+    group_id: groupId,
+    group_name: name,
+    slide_order: place,
+    // To group items is to mark them "Marketing ready".
+    ...(have && isReadyMark(have) ? {} : { ready_at: now() }),
+  }, { onConflict: 'item_key' });
+  if (error) throw new Error(error.message);
+}
+
+function withGroup(item: LibraryItem, groupId: string, name: string, place: number, size: number): LibraryItem {
+  return { ...item, ready: true, group: { id: groupId, name, order: place, size } };
+}
+
+/** Puts items in one group, in the order given (the first slide first). They become marked "Marketing ready". */
+async function fillGroup(admin: SupabaseClient, items: LibraryItem[], groupId: string, name: string, members: LibraryItem[], by: string, now: () => string): Promise<LibraryItem[]> {
+  const marks = await readGalleryMarks(admin);
+  for (let i = 0; i < members.length; i++) await placeInGroup(admin, members[i], marks, groupId, name, i + 1, by, now);
+  return members.map((item, i) => withGroup(item, groupId, name, i + 1, members.length));
+}
+
+export interface GroupChange {
+  group_id: string;
+  group_name: string;
+  /** The items of the group now, first slide first. */
+  members: { item_id: string; slide_order: number }[];
+  /** Ids that are not in the gallery. Nothing was done for them. */
+  unknown: string[];
+}
+
+export class GroupError extends Error {}
+
+/** A new group made of these items. Nothing is made when none of the ids is in the gallery. */
+export async function createGroup(admin: SupabaseClient, items: LibraryItem[], ids: string[], name: string, by: string, now: () => string = () => new Date().toISOString()): Promise<GroupChange> {
+  const { items: members, unknown } = resolveIds(items, ids);
+  if (!members.length) throw new GroupError('None of these items is in the gallery');
+  const groupId = randomUUID();
+  const placed = await fillGroup(admin, items, groupId, name, members, by, now);
+  return { group_id: groupId, group_name: name, members: placed.map((m, i) => ({ item_id: m.id, slide_order: i + 1 })), unknown };
+}
+
+/** The group holds exactly these items, in this order: added, taken out and numbered again. */
+export async function setGroupMembers(admin: SupabaseClient, items: LibraryItem[], groupId: string, ids: string[], by: string, now: () => string = () => new Date().toISOString()): Promise<GroupChange> {
+  const marks = await readGalleryMarks(admin);
+  const current = groupMembers(marks, groupId);
+  if (!current.length) throw new GroupError('There is no group with that id');
+  const { items: members, unknown } = resolveIds(items, ids);
+  if (!members.length) throw new GroupError('None of these items is in the gallery');
+  const name = current[0].group_name ?? '';
+  const staying = new Set(members.map((m) => dedupeKey(m)));
+  for (const m of current) {
+    if (staying.has(m.item_key)) continue;
+    const { error } = await admin.from(MARKS_TABLE).update(NO_GROUP).eq('item_key', m.item_key);
+    if (error) throw new Error(error.message);
+  }
+  const placed = await fillGroup(admin, items, groupId, name, members, by, now);
+  return { group_id: groupId, group_name: name, members: placed.map((m, i) => ({ item_id: m.id, slide_order: i + 1 })), unknown };
+}
+
+/** A new name for a group. */
+export async function renameGroup(admin: SupabaseClient, groupId: string, name: string): Promise<{ group_id: string; group_name: string }> {
+  const { data, error } = await admin.from(MARKS_TABLE).update({ group_name: name }).eq('group_id', groupId).select('item_key');
+  if (error) throw new Error(error.message);
+  if (!data || (data as unknown[]).length === 0) throw new GroupError('There is no group with that id');
+  return { group_id: groupId, group_name: name };
+}
+
+/** One item leaves its group; the places of the others close up. */
+export async function removeFromGroup(admin: SupabaseClient, items: LibraryItem[], groupId: string, id: string): Promise<{ group_id: string; members: { item_id: string; slide_order: number }[] }> {
+  const marks = await readGalleryMarks(admin);
+  const current = groupMembers(marks, groupId);
+  if (!current.length) throw new GroupError('There is no group with that id');
+  const item = items.find((i) => i.id === id);
+  const key = item ? dedupeKey(item) : null;
+  if (!key || !current.some((m) => m.item_key === key)) throw new GroupError('That item is not in this group');
+  const { error } = await admin.from(MARKS_TABLE).update(NO_GROUP).eq('item_key', key);
+  if (error) throw new Error(error.message);
+  const after = await readGalleryMarks(admin);
+  await numberSlides(admin, after, groupId);
+  return { group_id: groupId, members: groupMembers(after, groupId).filter((m) => m.item_key !== key).map((m, i) => ({ item_id: m.item_id ?? m.item_key, slide_order: i + 1 })) };
+}
+
+/** The group ends: its items are marked "Marketing ready" as before, and stand alone. */
+export async function dissolveGroup(admin: SupabaseClient, groupId: string): Promise<{ group_id: string }> {
+  const { data, error } = await admin.from(MARKS_TABLE).update(NO_GROUP).eq('group_id', groupId).select('item_key');
+  if (error) throw new Error(error.message);
+  if (!data || (data as unknown[]).length === 0) throw new GroupError('There is no group with that id');
+  return { group_id: groupId };
+}
+
+/** What the gallery says of each group, for a listing: its name, how many items, how many of them used in a post. */
+export function groupSummaries(items: LibraryItem[]): { group_id: string; group_name: string; size: number; posted_size: number; ready_size: number }[] {
+  const out = new Map<string, { group_id: string; group_name: string; size: number; posted_size: number; ready_size: number }>();
+  for (const item of items) {
+    if (!item.group) continue;
+    const g = out.get(item.group.id) ?? { group_id: item.group.id, group_name: item.group.name, size: 0, posted_size: 0, ready_size: 0 };
+    g.size += 1;
+    if (item.posted) g.posted_size += 1;
+    if (item.ready) g.ready_size += 1;
+    out.set(item.group.id, g);
+  }
+  return [...out.values()].sort((a, b) => a.group_name.localeCompare(b.group_name));
+}
+
+/**
+ * The item as Esry's script and the page read it: the group and the post written out flat
+ * beside the rest (`group_id`, `group_name`, `slide_order`, `posted_at`, `post_ref`).
+ */
+export function flatItem(item: LibraryItem): LibraryItem & {
+  group_id: string | null;
+  group_name: string | null;
+  slide_order: number | null;
+  group_size: number | null;
+  posted_at: string | null;
+  post_ref: string | null;
+} {
+  return {
+    ...item,
+    group_id: item.group?.id ?? null,
+    group_name: item.group?.name ?? null,
+    slide_order: item.group?.order ?? null,
+    group_size: item.group?.size ?? null,
+    posted_at: item.posted?.at ?? null,
+    post_ref: item.posted?.link ?? null,
+  };
 }

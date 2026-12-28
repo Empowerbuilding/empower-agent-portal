@@ -6,6 +6,13 @@ import assert from 'node:assert/strict';
 import {
   EXTRAS_TTL_MS,
   applyGalleryMarks,
+  createGroup,
+  dissolveGroup,
+  flatItem,
+  GROUP_MAX_ITEMS,
+  GROUP_NAME_MAX,
+  groupMembers,
+  groupSummaries,
   accountName,
   catalogCards,
   cloudinaryFileKey,
@@ -27,11 +34,17 @@ import {
   parseLimit,
   parseOffset,
   parseFlag,
+  parseGroupRequest,
   parsePostedRequest,
   parseReadyRequest,
   parseSince,
   planTitle,
+  removeFromGroup,
+  readGalleryMarks,
+  renameGroup,
   resetExtrasCache,
+  setGroupMembers,
+  sortLibrary,
   setMarketingReady,
   type GalleryMark,
   findItemByUrl,
@@ -361,10 +374,15 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
       if (table === 'render_marketing_ready') {
         if (markTableFails) throw new Error('relation "render_marketing_ready" does not exist');
         const pick = (r: Record<string, unknown>): GalleryMark => ({
-          item_key: String(r.item_key), url: String(r.url), marked_by: (r.marked_by as string) ?? null, marked_at: (r.marked_at as string) ?? null,
+          item_key: String(r.item_key), item_id: (r.item_id as string) ?? null, url: String(r.url), marked_by: (r.marked_by as string) ?? null, marked_at: (r.marked_at as string) ?? null,
           ready_at: (r.ready_at as string) ?? null, posted_at: (r.posted_at as string) ?? null, posted_by: (r.posted_by as string) ?? null,
           posted_where: (r.posted_where as string) ?? null, posted_link: (r.posted_link as string) ?? null,
+          group_id: (r.group_id as string) ?? null, group_name: (r.group_name as string) ?? null, slide_order: typeof r.slide_order === 'number' ? r.slide_order : null,
         });
+        const has = (r: Record<string, unknown>, column: string, value: unknown) => {
+          const v = r[column];
+          return value === null ? v === null || v === undefined : v === value;
+        };
         const write = (keys: string[], changes: Record<string, unknown> | null) => {
           for (const k of keys) {
             if (changes === null) markRows.delete(k);
@@ -373,18 +391,19 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
             else if (markRows.has(k)) markRows.set(k, { ...markRows.get(k)!, ...changes });
           }
         };
-        // What `.eq()` gives: awaited as it is, or narrowed with `.is(column, null)`.
+        // What `.eq(column, value)` gives: awaited as it is, narrowed with `.is(column, null)`,
+        // or followed by `.select('item_key')`, which answers with the rows that were changed.
         const tail = (keys: string[], changes: Record<string, unknown> | null, label: string) => {
-          const run = () => { markWrites.push(label); write(keys, changes); return { error: null }; };
+          const run = () => { markWrites.push(label); write(keys, changes); return keys; };
           return {
             is(column: string, value: unknown) {
-              const kept = keys.filter((k) => {
-                const v = markRows.get(k)?.[column];
-                return value === null ? v === null || v === undefined : v === value;
-              });
-              return Promise.resolve({ ok: tail(kept, changes, `${label} where ${column} is null`).then(() => null) } && { error: null });
+              const kept = keys.filter((k) => has(markRows.get(k)!, column, value));
+              markWrites.push(`${label} where ${column} is ${value}`);
+              write(kept, changes);
+              return Promise.resolve({ error: null });
             },
-            then(onOk: (v: unknown) => unknown) { return onOk(run()); },
+            select(_columns: string) { return Promise.resolve({ data: run().map((k) => ({ item_key: k })), error: null }); },
+            then(onOk: (v: unknown) => unknown) { run(); return onOk({ error: null }); },
           };
         };
         return {
@@ -392,7 +411,7 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
           select() {
             return {
               data: [...markRows.values()].map(pick), error: null,
-              eq: (_column: string, key: string) => ({ maybeSingle: async () => ({ data: markRows.has(key) ? pick(markRows.get(key)!) : null, error: null }) }),
+              eq: (column: string, key: unknown) => ({ maybeSingle: async () => ({ data: [...markRows.values()].find((r) => has(r, column, key)) ? pick([...markRows.values()].find((r) => has(r, column, key))!) : null, error: null }) }),
             };
           },
           async upsert(row: Record<string, unknown>, opts: { onConflict: string }) {
@@ -402,8 +421,8 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
             markRows.set(String(row.item_key), { ...(markRows.get(String(row.item_key)) ?? {}), ...row });
             return { error: null };
           },
-          update(changes: Record<string, unknown>) { return { eq: (_column: string, key: string) => tail([key], changes, `update ${key}`) }; },
-          delete() { return { eq: (_column: string, key: string) => tail([key], null, `delete ${key}`) }; },
+          update(changes: Record<string, unknown>) { return { eq: (column: string, value: unknown) => tail([...markRows.entries()].filter(([, r]) => has(r, column, value)).map(([k]) => k), changes, `update ${column}=${value}`) }; },
+          delete() { return { eq: (column: string, value: unknown) => tail([...markRows.entries()].filter(([, r]) => has(r, column, value)).map(([k]) => k), null, `delete ${column}=${value}`) }; },
         };
       }
       assert.equal(table, 'portal_users');
@@ -770,12 +789,12 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
       assert.equal(markRows.size, 0);
 
       // The body of a request to mark files posted.
-      assert.deepEqual(parsePostedRequest({ urls: [' https://a.test/1.jpg '], posted: true }), { urls: ['https://a.test/1.jpg'], id: null, posted: true, where: null, link: null, orgId: null });
+      assert.deepEqual(parsePostedRequest({ urls: [' https://a.test/1.jpg '], posted: true }), { urls: ['https://a.test/1.jpg'], id: null, groupId: null, posted: true, where: null, link: null, orgId: null });
       assert.deepEqual(
         parsePostedRequest({ urls: ['https://a.test/1.jpg', 'https://a.test/2.jpg'], posted: false, where: ' IG story ', link: 'https://www.instagram.com/p/1', orgId: 'org-1' }),
-        { urls: ['https://a.test/1.jpg', 'https://a.test/2.jpg'], id: null, posted: false, where: 'IG story', link: 'https://www.instagram.com/p/1', orgId: 'org-1' },
+        { urls: ['https://a.test/1.jpg', 'https://a.test/2.jpg'], id: null, groupId: null, posted: false, where: 'IG story', link: 'https://www.instagram.com/p/1', orgId: 'org-1' },
       );
-      assert.deepEqual(parsePostedRequest({ id: ' r:abc ', posted: true, link: null }), { urls: [], id: 'r:abc', posted: true, where: null, link: null, orgId: null });
+      assert.deepEqual(parsePostedRequest({ id: ' r:abc ', posted: true, link: null }), { urls: [], id: 'r:abc', groupId: null, posted: true, where: null, link: null, orgId: null });
       assert.equal(parsePostedRequest({ urls: Array.from({ length: POSTED_MAX_URLS }, (_, i) => `https://a.test/${i}.jpg`), posted: true })?.urls.length, POSTED_MAX_URLS);
       assert.equal(parsePostedRequest({ urls: Array.from({ length: POSTED_MAX_URLS + 1 }, (_, i) => `https://a.test/${i}.jpg`), posted: true }), null, 'too many files in one request');
       assert.equal(parsePostedRequest({ urls: [], posted: true }), null, 'no file: nothing is marked');
@@ -794,8 +813,142 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
       assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'], posted: true, where: '' })?.where, null);
       assert.equal(parsePostedRequest(null), null);
       assert.equal(parsePostedRequest('posted'), null);
+      // A whole group, by its id.
+      assert.deepEqual(parsePostedRequest({ group_id: ' g-1 ', posted: true, where: 'Barnhaus carousel' }), { urls: [], id: null, groupId: 'g-1', posted: true, where: 'Barnhaus carousel', link: null, orgId: null });
+      assert.equal(parsePostedRequest({ group_id: '', posted: true }), null, 'an empty id is no group');
+      assert.equal(parsePostedRequest({ group_id: 'g-1', posted: true, urls: ['https://a.test/1.jpg'] }), null, 'a group and addresses together: not one thing');
+
+    // ── Groups — the items that go together in one post ──────────────────────────────
+    {
+      const [a, b, c, d] = first.items.filter((i) => i.kind === 'picture' && i.source === 'render_studio').slice(0, 4);
+      await setMarketingReady(admin as never, first.items, pic.id, false, 'Mitchell');
+      await setMarketingReady(admin as never, first.items, video.id, false, 'Mitchell');
+      assert.equal(markRows.size, 0, 'the table starts empty');
+
+      // The body of a request about groups says one thing.
+      assert.deepEqual(parseGroupRequest({ ids: [' a ', 'b'], name: ' Boerne Hilltop ', orgId: 'org-1' }), { type: 'create', ids: ['a', 'b'], name: 'Boerne Hilltop', orgId: 'org-1' });
+      assert.deepEqual(parseGroupRequest({ group_id: 'g-1', ids: ['b', 'a'], orgId: 'org-1' }), { type: 'members', groupId: 'g-1', ids: ['b', 'a'], orgId: 'org-1' });
+      assert.deepEqual(parseGroupRequest({ group_id: 'g-1', name: 'The Highland', orgId: 'org-1' }), { type: 'rename', groupId: 'g-1', name: 'The Highland', orgId: 'org-1' });
+      assert.deepEqual(parseGroupRequest({ group_id: 'g-1', id: 'a', orgId: 'org-1' }), { type: 'remove', groupId: 'g-1', id: 'a', orgId: 'org-1' });
+      assert.deepEqual(parseGroupRequest({ group_id: 'g-1', dissolve: true, orgId: 'org-1' }), { type: 'dissolve', groupId: 'g-1', orgId: 'org-1' });
+      assert.equal(parseGroupRequest({ ids: ['a'], name: 'Boerne' }), null, 'no organization signed into: nothing');
+      assert.equal(parseGroupRequest({ group_id: 'g-1', ids: ['a'], name: 'Boerne', orgId: 'org-1' }), null, 'two things at once');
+      assert.equal(parseGroupRequest({ group_id: 'g-1', dissolve: true, ids: ['a'], orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest({ group_id: 'g-1', orgId: 'org-1' }), null, 'nothing said');
+      assert.equal(parseGroupRequest({ ids: [], name: 'Boerne', orgId: 'org-1' }), null, 'a group of nothing');
+      assert.equal(parseGroupRequest({ ids: Array.from({ length: GROUP_MAX_ITEMS + 1 }, (_, i) => `id-${i}`), name: 'Boerne', orgId: 'org-1' }), null, 'too many items for one group');
+      assert.equal(parseGroupRequest({ ids: [1], name: 'Boerne', orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest({ ids: ['a', ''], name: 'Boerne', orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest({ ids: ['a'], orgId: 'org-1' }), null, 'a new group needs a name');
+      assert.equal(parseGroupRequest({ ids: ['a'], name: '   ', orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest({ ids: ['a'], name: 5, orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest({ ids: ['a'], name: 'x'.repeat(GROUP_NAME_MAX + 20), orgId: 'org-1' })?.type === 'create' ? (parseGroupRequest({ ids: ['a'], name: 'x'.repeat(GROUP_NAME_MAX + 20), orgId: 'org-1' }) as { name: string }).name.length : 0, GROUP_NAME_MAX, 'a long name is cut, not refused');
+      assert.equal(parseGroupRequest({ group_id: '', dissolve: true, orgId: 'org-1' }), null, 'an empty id is no group');
+      assert.equal(parseGroupRequest({ group_id: 'g-1', dissolve: 'yes', orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest({ group_id: 'g-1', name: '', orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest({ group_id: 'g-1', id: '  ', orgId: 'org-1' }), null);
+      assert.equal(parseGroupRequest(null), null);
+      assert.equal(parseGroupRequest('group'), null);
+
+      // A new group: its items in the order given, each marked "Marketing ready".
+      // In an order that is not the order of the dates (the list is newest first, a then b then c).
+      const made = await createGroup(admin as never, first.items, [c.id, a.id, 'no-such-id', b.id, a.id], 'Boerne Hilltop', 'Mitchell', () => '2026-12-28T06:00:00Z');
+      assert.deepEqual(made.unknown, ['no-such-id'], 'an id that is not in the gallery is said, and nothing is done for it');
+      assert.deepEqual(made.members, [{ item_id: c.id, slide_order: 1 }, { item_id: a.id, slide_order: 2 }, { item_id: b.id, slide_order: 3 }], 'the order given, and an id twice once');
+      assert.equal(made.group_name, 'Boerne Hilltop');
+      assert.equal(markRows.size, 3);
+      const rowA = markRows.get(dedupeKey(a))!;
+      assert.equal(rowA.group_id, made.group_id);
+      assert.equal(rowA.group_name, 'Boerne Hilltop');
+      assert.equal(rowA.slide_order, 2);
+      assert.equal(rowA.ready_at, '2026-12-28T06:00:00Z', 'to group items is to mark them ready');
+
+      // What the gallery says of the group.
+      const lib = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => cache.at + 1000);
+      const ga = lib.items.find((i) => i.id === a.id)!;
+      assert.deepEqual(ga.group, { id: made.group_id, name: 'Boerne Hilltop', order: 2, size: 3 });
+      assert.equal(ga.ready, true);
+      assert.equal(lib.items.find((i) => i.id === d.id)!.group, null, 'an item outside the group');
+      const flat = flatItem(ga);
+      assert.equal(flat.group_id, made.group_id);
+      assert.equal(flat.group_name, 'Boerne Hilltop');
+      assert.equal(flat.slide_order, 2);
+      assert.equal(flat.group_size, 3);
+      assert.equal(flat.posted_at, null);
+      assert.equal(flat.post_ref, null);
+      assert.deepEqual(sortLibrary(lib.items, { groupId: made.group_id }).map((i) => i.id), [c.id, a.id, b.id], 'a group is listed in the order of the post, not of the dates');
+      assert.equal(filterLibrary(lib.items, { grouped: true }).length, 3);
+      assert.equal(filterLibrary(lib.items, { grouped: false }).length, lib.items.length - 3);
+      assert.equal(filterLibrary(lib.items, { ready: true }).length, 3, 'the items of a group are the marked ones');
+      assert.deepEqual(groupSummaries(lib.items), [{ group_id: made.group_id, group_name: 'Boerne Hilltop', size: 3, posted_size: 0, ready_size: 3 }]);
+
+      // A group is one post: one slide marked posted marks the whole group.
+      const posted = await setPosted(admin as never, lib.items, [b.url], true, 'Esry', { where: 'Barnhaus carousel', link: null }, () => '2026-12-28T07:00:00Z');
+      assert.deepEqual(posted.alsoMarked.map((x) => x.item_id), [a.id, c.id], 'the other slides are marked with it');
+      assert.ok([...markRows.values()].every((r) => r.posted_at === '2026-12-28T07:00:00Z' && r.posted_where === 'Barnhaus carousel'));
+      await setPosted(admin as never, lib.items, [c.url], false, 'Esry', { where: null, link: null });
+      assert.ok([...markRows.values()].every((r) => !r.posted_at), 'and the mark taken from one slide is taken from all');
+      // The mark "Marketing ready" taken from an item that was posted: its row stays (for the post)
+      // and it leaves the group.
+      await setPosted(admin as never, lib.items, [a.url], true, 'Esry', { where: 'Carousel', link: null }, () => '2026-12-28T07:30:00Z');
+      await setMarketingReady(admin as never, lib.items, b.id, false, 'Mitchell');
+      const rowB = markRows.get(dedupeKey(b))!;
+      assert.equal(rowB.ready_at, null);
+      assert.equal(rowB.posted_at, '2026-12-28T07:30:00Z', 'the post is kept');
+      assert.equal(rowB.group_id, null, 'and the item is out of the group');
+      assert.equal(markRows.get(dedupeKey(a))!.slide_order, 2, 'the places of the group close up: the third slide becomes the second');
+      assert.equal(markRows.get(dedupeKey(c))!.slide_order, 1);
+      await setPosted(admin as never, lib.items, [c.url], false, 'Esry', { where: null, link: null });
+      await setMarketingReady(admin as never, first.items, b.id, true, 'Mitchell');
+      await setGroupMembers(admin as never, lib.items, made.group_id, [c.id, a.id, b.id], 'Mitchell');
+
+      // A new name.
+      await renameGroup(admin as never, made.group_id, 'The Boerne House');
+      assert.ok([...markRows.values()].every((r) => r.group_name === 'The Boerne House'));
+      await assert.rejects(renameGroup(admin as never, 'no-such-group', 'x'), /no group/);
+
+      // One item leaves: the places of the others close up, and it stays marked.
+      const after = await removeFromGroup(admin as never, lib.items, made.group_id, a.id);
+      assert.deepEqual(after.members, [{ item_id: c.id, slide_order: 1 }, { item_id: b.id, slide_order: 2 }]);
+      assert.equal(markRows.get(dedupeKey(a))!.group_id, null);
+      assert.equal(markRows.get(dedupeKey(a))!.slide_order, null);
+      assert.equal(typeof markRows.get(dedupeKey(a))!.ready_at, 'string', 'it leaves the group, not the marks');
+      assert.equal(markRows.get(dedupeKey(b))!.slide_order, 2, 'the second slide stays the second');
+      assert.equal(markRows.get(dedupeKey(c))!.slide_order, 1);
+      await assert.rejects(removeFromGroup(admin as never, lib.items, made.group_id, d.id), /not in this group/);
+
+      // The group holds exactly these, in this order: one added in front, one taken out.
+      const set = await setGroupMembers(admin as never, lib.items, made.group_id, [d.id, b.id], 'Mitchell');
+      assert.deepEqual(set.members, [{ item_id: d.id, slide_order: 1 }, { item_id: b.id, slide_order: 2 }]);
+      assert.equal(set.group_name, 'The Boerne House', 'the name stays');
+      assert.equal(markRows.get(dedupeKey(c))!.group_id, null, 'an item not named any more leaves the group');
+      assert.equal(typeof markRows.get(dedupeKey(d))!.ready_at, 'string', 'an item added to a group is marked ready');
+      await assert.rejects(setGroupMembers(admin as never, lib.items, made.group_id, ['nope'], 'Mitchell'), /None of these/);
+
+      // Taking the mark "Marketing ready" back takes the item out of the group.
+      await setMarketingReady(admin as never, lib.items, d.id, false, 'Mitchell');
+      assert.equal(markRows.has(dedupeKey(d)), false, 'not posted and not marked: no row');
+      assert.deepEqual(groupMembers(await readGalleryMarks(admin as never), made.group_id).map((m) => m.item_key), [dedupeKey(b)]);
+
+      // The group ends; its item stays marked and stands alone.
+      await dissolveGroup(admin as never, made.group_id);
+      assert.equal(markRows.get(dedupeKey(b))!.group_id, null);
+      assert.equal(typeof markRows.get(dedupeKey(b))!.ready_at, 'string');
+      assert.deepEqual(groupSummaries((await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => cache.at + 1000)).items), []);
+
+      // A group of nothing that is in the gallery makes nothing.
+      await assert.rejects(createGroup(admin as never, first.items, ['nope'], 'Nothing', 'Mitchell'), /None of these/);
+      assert.equal(markRows.size, 3, 'nothing was made: the three items that are still marked');
+      // A group of one item is a post of one picture.
+      const single = await createGroup(admin as never, first.items, [d.id], 'One picture', 'Mitchell');
+      assert.equal(single.members.length, 1);
+      assert.equal(markRows.size, 4);
+      await dissolveGroup(admin as never, single.group_id);
+      for (const one of [a, b, c, d]) await setMarketingReady(admin as never, first.items, one.id, false, 'Mitchell');
+      assert.equal(markRows.size, 0, 'the table ends empty');
+    }
     }
   }
 }
 
-console.log('test-render-library: 13 checks passed');
+console.log('test-render-library: 14 checks passed');

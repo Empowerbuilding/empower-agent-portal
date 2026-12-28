@@ -4,7 +4,8 @@ import { libraryDepsFromEnv } from '@/lib/render-library-deps';
 import {
   countByAccount,
   countByKind,
-  filterLibrary,
+  flatItem,
+  groupSummaries,
   loadRenderLibrary,
   parseLimit,
   parseOffset,
@@ -12,6 +13,7 @@ import {
   parseSince,
   scopeFilters,
   sessionMayReadLibrary,
+  sortLibrary,
   tokenMatches,
 } from '@/lib/render-library';
 
@@ -29,6 +31,10 @@ import {
 // (Mitch, 2026-12-27, 10:38 PM); marking is done by POST /api/renders/ready.
 // `posted=0` leaves out what was used in a post already (Mitch, 2026-12-27, 11:10 PM); that mark
 // is made by POST /api/renders/posted.
+// `group_id=<id>` gives one group — the items that go together in one post — in the order of the
+// post; `grouped=1` only what belongs to a group, `grouped=0` only what stands alone (Mitch,
+// 2026-12-27, 11:18 PM). Each item also says its group and its post flat out: group_id,
+// group_name, slide_order, group_size, posted_at, post_ref.
 
 export async function GET(req: NextRequest) {
   // ── Who is asking ────────────────────────────────────────────────────────
@@ -67,6 +73,8 @@ export async function GET(req: NextRequest) {
     favorites: p.get('favorites') === '1' || p.get('favorites') === 'true',
     ready: parseFlag(p.get('ready')),
     posted: parseFlag(p.get('posted')),
+    grouped: parseFlag(p.get('grouped')),
+    groupId: p.get('group_id')?.trim().slice(0, 80) || undefined,
   };
   // Another member of the organization sees what is marked "Marketing ready", whatever was asked.
   const scoped = scopeFilters(filters, fullAccess);
@@ -79,7 +87,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'The library could not be read', detail: err instanceof Error ? err.message : String(err) }, { status: 502 });
   }
 
-  const matching = filterLibrary(library.items, scoped);
+  const matching = sortLibrary(library.items, scoped);
   const page = matching.slice(offset, offset + limit);
 
   return NextResponse.json(
@@ -93,11 +101,13 @@ export async function GET(req: NextRequest) {
       // What is marked "Marketing ready", of each kind; and how many of those were used in a post.
       ready_counts: countByKind(library.items.filter((i) => i.ready)),
       posted_count: library.items.filter((i) => i.ready && i.posted).length,
+      // Every group: its name, how many items, how many of them used in a post.
+      groups: fullAccess ? groupSummaries(library.items) : groupSummaries(library.items.filter((i) => i.ready)),
       sources: library.sources,
       total: matching.length,
       offset,
       limit,
-      items: page,
+      items: page.map(flatItem),
     },
     { headers: { 'Cache-Control': 'no-store' } },
   );
