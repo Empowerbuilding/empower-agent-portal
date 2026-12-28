@@ -352,6 +352,65 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
   assert.equal((await fetchRenders(renderClient() as never)).length, 2678, 'the whole table, page after page');
   assert.deepEqual(ranges, [[0, 999], [1000, 1999], [2000, 2999]], 'pages of 1,000 until a short page, and no page after it');
 
+  // A table that tells its count with the first page: the other pages are read all at once.
+  {
+    const asked: [number, number][] = [];
+    let selects = 0;
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const big = Array.from({ length: 2500 }, (_, i) => mk(i));
+    const counted = {
+      from(table: string) {
+        assert.equal(table, 'renders');
+        return {
+          select(_cols: string, opts?: { count?: string }) {
+            if (selects++ === 0) assert.ok(opts?.count === 'exact', 'the first page asks for the count');
+            else assert.equal(opts, undefined, 'the other pages are read without asking for the count again');
+            return this;
+          },
+          order() { return this; },
+          async range(from: number, to: number) {
+            asked.push([from, to]);
+            // The second and the third page both wait here: they can only have been asked together.
+            if (from > 0) await gate;
+            return { data: big.slice(from, to + 1), error: null, count: from === 0 ? big.length : null };
+          },
+        };
+      },
+    };
+    const reading = fetchRenders(counted as never);
+    await new Promise((r) => setTimeout(r, 20));
+    // Both later pages are waiting at the gate: read one after the other, the third could not have
+    // been asked yet.
+    assert.deepEqual(asked[0], [0, 999], 'the first page is asked first');
+    assert.deepEqual(asked.slice(1), [[1000, 1999], [2000, 2999]], 'the other pages are asked together, before any of them answers');
+    release!();
+    const all = await reading;
+    assert.equal(all.length, 2500);
+    assert.deepEqual(asked, [[0, 999], [1000, 1999], [2000, 2999]], 'the other pages follow from the count, and no page past the end');
+    assert.equal(all[0].id, 'row-0');
+    assert.equal(all[2500 - 1].id, 'row-2499', 'the rows come back in the order of the pages');
+  }
+  // A short first page is the whole table: no other page is asked for.
+  {
+    const small = Array.from({ length: 400 }, (_, i) => mk(i));
+    const askedSmall: number[] = [];
+    const countedSmall = {
+      from() {
+        return {
+          select() { return this; },
+          order() { return this; },
+          async range(from: number, to: number) {
+            askedSmall.push(from);
+            return { data: small.slice(from, to + 1), error: null, count: small.length };
+          },
+        };
+      },
+    };
+    assert.equal((await fetchRenders(countedSmall as never)).length, 400);
+    assert.deepEqual(askedSmall, [0], 'a short first page is the whole table: nothing else is asked');
+  }
+
   const video500 = Array.from({ length: 500 }, (_, i) => ({ public_id: `v${i}`, resource_type: 'video', format: 'mp4', secure_url: `https://res.cloudinary.com/barn/video/upload/v1/v${i}.mp4`, created_at: '2026-12-01T00:00:00Z' }));
   const cf = cloudinaryFetch(
     { status: 200, body: { resources: video500, next_cursor: 'abc' } },
@@ -383,6 +442,12 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
   assert.ok(first.sources.catalog_cards.ok);
   assert.equal(cf.calls.filter((c) => c.url.includes('resources/image')).length, 1);
   assert.ok(cf.calls.find((c) => c.url.includes('resources/image'))!.url.includes('prefix=concept-cards%2Ffinal'), 'the cards are asked for by their folder');
+  // Cloudinary answers 400 to a listing with a prefix that has no type (live, 2026-12-27).
+  assert.ok(cf.calls.filter((c) => c.url.includes('prefix=')).every((c) => c.url.includes('type=upload')), 'a listing by folder names the type too');
+  assert.ok(
+    cf.calls.every((c) => (c.init?.headers as Record<string, string> | undefined)?.Authorization === 'Basic ' + Buffer.from('k:s').toString('base64')),
+    'every Cloudinary call carries the account it was given (key k, secret s)',
+  );
   assert.equal(adminCalls.length, 1);
   assert.deepEqual(adminCalls[0], ['19bd12de-ca38-4677-8991-5e2ce115bdd4'], 'every portal user of the table is named in one request');
   assert.equal(first.items.length, 2677 + 501 + 1 + 1, 'four sources, nothing dropped: ' + JSON.stringify(first.sources));

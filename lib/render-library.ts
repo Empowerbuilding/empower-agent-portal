@@ -409,19 +409,36 @@ async function readSource(read: () => Promise<LibraryItem[] | { items: LibraryIt
   }
 }
 
-/** Every row of the Render Studio's table, newest first. One page is at most 1,000 rows. */
+async function renderPage(renderClient: SupabaseClient, offset: number, withCount: boolean): Promise<{ rows: RenderRow[]; count: number | null }> {
+  const { data, error, count } = await renderClient
+    .from('renders')
+    .select('*', withCount ? { count: 'exact' } : undefined)
+    .order('created_at', { ascending: false })
+    .range(offset, offset + RENDERS_PAGE - 1);
+  if (error) throw new Error(error.message);
+  return { rows: (data ?? []) as unknown as RenderRow[], count: typeof count === 'number' ? count : null };
+}
+
+/**
+ * Every row of the Render Studio's table, newest first. One page is at most 1,000 rows. The first
+ * page tells how many rows there are, and the other pages are read all at once.
+ */
 export async function fetchRenders(renderClient: SupabaseClient): Promise<RenderRow[]> {
-  const rows: RenderRow[] = [];
-  for (let offset = 0; ; offset += RENDERS_PAGE) {
-    const { data, error } = await renderClient
-      .from('renders')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .range(offset, offset + RENDERS_PAGE - 1);
-    if (error) throw new Error(error.message);
-    const page = (data ?? []) as unknown as RenderRow[];
-    rows.push(...page);
-    if (page.length < RENDERS_PAGE) break;
+  const first = await renderPage(renderClient, 0, true);
+  const rows = [...first.rows];
+  if (first.rows.length < RENDERS_PAGE) return rows;
+
+  if (first.count !== null) {
+    const pages = Math.ceil(first.count / RENDERS_PAGE);
+    const rest = await Promise.all(Array.from({ length: Math.max(0, pages - 1) }, (_, i) => renderPage(renderClient, (i + 1) * RENDERS_PAGE, false)));
+    for (const page of rest) rows.push(...page.rows);
+    return rows;
+  }
+  // No count came with the first page: read on until a short page.
+  for (let offset = RENDERS_PAGE; ; offset += RENDERS_PAGE) {
+    const page = await renderPage(renderClient, offset, false);
+    rows.push(...page.rows);
+    if (page.rows.length < RENDERS_PAGE) break;
   }
   return rows;
 }
@@ -456,7 +473,9 @@ async function listCloudinary(
 ): Promise<CloudResource[]> {
   const authorization = 'Basic ' + Buffer.from(`${cloudinary.key}:${cloudinary.secret}`).toString('base64');
   const base = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudinary.cloud)}/resources/${resourceType}`;
-  const query = `max_results=${CLOUDINARY_PAGE}&fields=public_id,resource_type,format,secure_url,created_at`
+  // `type=upload` is required by Cloudinary as soon as a prefix is given ("Missing required
+  // parameter - type", seen live on 2026-12-27) and harmless without one.
+  const query = `max_results=${CLOUDINARY_PAGE}&type=upload&fields=public_id,resource_type,format,secure_url,created_at`
     + (prefix ? `&prefix=${encodeURIComponent(prefix)}` : '');
   const out: CloudResource[] = [];
   let url = `${base}?${query}`;
