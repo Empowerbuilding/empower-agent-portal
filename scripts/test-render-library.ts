@@ -5,9 +5,11 @@
 import assert from 'node:assert/strict';
 import {
   EXTRAS_TTL_MS,
+  applyReadyMarks,
   accountName,
   catalogCards,
   cloudinaryFileKey,
+  dedupeKey,
   cloudinaryVideoThumb,
   countByAccount,
   countByKind,
@@ -21,11 +23,16 @@ import {
   itemFromRender,
   mergeLibrary,
   onePerFile,
+  originAllowed,
   parseLimit,
   parseOffset,
+  parseReady,
+  parseReadyRequest,
   parseSince,
   planTitle,
   resetExtrasCache,
+  setMarketingReady,
+  type ReadyMark,
   loadRenderLibrary,
   type ExtrasCache,
   type LibraryDeps,
@@ -62,6 +69,7 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
   title: 'A house',
   prompt: null,
   favorite: false,
+  ready: false,
   created_at: '2026-12-20T10:00:00+00:00',
   ...over,
 });
@@ -337,8 +345,30 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     },
   });
   const adminCalls: string[][] = [];
+  // The marks table as the database has it: rows by item_key. `markTableFails` makes it refuse.
+  const markRows = new Map<string, Record<string, unknown>>();
+  let markTableFails = false;
+  const markWrites: string[] = [];
   const admin = {
     from(table: string) {
+      if (table === 'render_marketing_ready') {
+        if (markTableFails) throw new Error('relation "render_marketing_ready" does not exist');
+        return {
+          select() {
+            return { data: [...markRows.values()].map((r) => ({ item_key: r.item_key, url: r.url, marked_by: r.marked_by, marked_at: r.marked_at })), error: null };
+          },
+          async upsert(row: Record<string, unknown>, opts: { onConflict: string }) {
+            assert.equal(opts.onConflict, 'item_key', 'the save is made on the column that has the unique rule');
+            markWrites.push('upsert ' + row.item_key);
+            // The unique rule: a second save of one item_key replaces the first, it does not add a row.
+            markRows.set(String(row.item_key), { ...row, marked_at: '2026-12-27T04:40:00Z' });
+            return { error: null };
+          },
+          delete() {
+            return { eq(_column: string, key: string) { markWrites.push('delete ' + key); markRows.delete(key); return { error: null }; } };
+          },
+        };
+      }
       assert.equal(table, 'portal_users');
       return {
         select() { return this; },
@@ -484,6 +514,7 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     cloudinary_videos: { ok: false, count: 0, error: 'not configured' },
     cloudinary_cards: { ok: false, count: 0, error: 'not configured' },
     catalog_cards: { ok: false, count: 0, error: 'not configured' },
+    marketing_ready: { ok: true, count: 0 },
   });
   assert.equal(none.calls.length, 0, 'with nothing configured no request leaves the server');
   assert.equal(bare.items.length, 2677);
@@ -504,7 +535,112 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
   assert.equal(r1.items.filter((i) => i.kind === 'video').length, 0, 'a refused source adds nothing');
   assert.equal(refusedCache.items, null, 'a failed read is not kept in place of the list that was there');
   assert.ok(refused.calls.length >= 2, 'Cloudinary was asked again once the kept list was old');
-  void crmFetch;
+
+  // ── "Marketing ready" ──────────────────────────────────────────────────────
+  // Mitch, 12/27, 10:38 PM: mark the images they like, and Esry pulls from those only.
+  {
+    const pic = item({ id: 'r:pic', url: 'https://res.cloudinary.com/dbyz6clmj/image/upload/v1/home-designs/generated/a.jpg' });
+    const vid = item({ id: 'cl:v', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/v1/v.mp4', thumb: 'https://res.cloudinary.com/dbyz6clmj/video/upload/so_0/v1/v.jpg', source: 'cloudinary_video', account: '' });
+    const two = [pic, vid];
+    const mark: ReadyMark = { item_key: dedupeKey(pic), url: pic.url, marked_by: 'Mitchell', marked_at: '2026-12-27T04:40:00Z' };
+    const withMark = applyReadyMarks(two, [mark]);
+    assert.deepEqual(withMark.map((i) => i.ready), [true, false], 'the mark is on its own file and on no other');
+    assert.equal(two[0].ready, false, 'the list given is not changed');
+    assert.notEqual(withMark[0], pic, 'a marked item is a copy');
+    assert.equal(withMark[1], vid, 'an item without a mark is the same object');
+    assert.deepEqual(applyReadyMarks(two, []).map((i) => i.ready), [false, false]);
+    // One file written two ways is one file: the mark written with a transformation is on the item without it.
+    const plain = item({ id: 'r:plain', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/v12/abc.mp4' });
+    const transformed = { item_key: dedupeKey(item({ id: 'x', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/ac_none,q_auto:best/v12/abc.mp4' })), url: '', marked_by: null, marked_at: null };
+    assert.equal(applyReadyMarks([plain], [transformed])[0].ready, true);
+
+    const unknown = await setMarketingReady(admin as never, first.items, 'no-such-item', true, 'Mitchell');
+    assert.equal(unknown.item, null, 'an id that is not in the gallery marks nothing');
+    assert.equal(markWrites.length, 0);
+
+    const video = first.items.find((i) => i.kind === 'video' && i.thumb)!;
+    const marked = await setMarketingReady(admin as never, first.items, video.id, true, 'Mitchell');
+    assert.equal(marked.item?.ready, true);
+    assert.equal(markRows.size, 1);
+    const row = [...markRows.values()][0];
+    assert.equal(row.item_key, dedupeKey(video));
+    assert.equal(row.url, video.url);
+    assert.equal(row.kind, 'video');
+    assert.equal(row.thumb_url, video.thumb, 'the still of a video is kept with its mark');
+    assert.equal(row.marked_by, 'Mitchell');
+
+    // Inside the lifetime of the kept lists a new mark is seen at once: the marks are read on every call.
+    {
+      // The kept lists are still good, so nothing is read again but the marks.
+      const before = cf.calls.length + sf.calls.length;
+      const fresh = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => cache.at + 1000);
+      assert.deepEqual(fresh.sources.marketing_ready, { ok: true, count: 1 }, 'a new mark is seen while the kept lists are still good');
+      assert.equal(cf.calls.length + sf.calls.length, before, 'Cloudinary and the CRM are not asked again for a mark');
+    }
+    const clockNow = clock;
+    const withOne = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => clockNow);
+    assert.deepEqual(withOne.sources.marketing_ready, { ok: true, count: 1 });
+    assert.equal(withOne.items.filter((i) => i.ready).length, 1);
+    assert.equal(filterLibrary(withOne.items, { ready: true }).length, 1, 'the only thing Esry is to pull');
+    assert.equal(filterLibrary(withOne.items, { ready: true })[0].id, video.id);
+    assert.equal(filterLibrary(withOne.items, { ready: false }).length, withOne.items.length - 1);
+    assert.equal(filterLibrary(withOne.items, { ready: true, kind: 'picture' }).length, 0, 'kind and mark together');
+
+    await setMarketingReady(admin as never, first.items, video.id, true, 'Michael');
+    assert.equal(markRows.size, 1, 'marking the same file again replaces its mark; it does not add a row');
+    assert.equal([...markRows.values()][0].marked_by, 'Michael');
+
+    const unmarked = await setMarketingReady(admin as never, first.items, video.id, false, 'Mitchell');
+    assert.equal(unmarked.item?.ready, false);
+    assert.equal(markRows.size, 0);
+    assert.deepEqual((await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => clockNow)).sources.marketing_ready, { ok: true, count: 0 });
+
+    // The marks cannot be read: the list still goes out, nothing in it is called ready, and it is said.
+    await setMarketingReady(admin as never, first.items, video.id, true, 'Mitchell');
+    markTableFails = true;
+    const blind = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => clockNow);
+    assert.equal(blind.items.length, withOne.items.length);
+    assert.equal(blind.items.some((i) => i.ready), false, 'a mark nobody can read marks nothing');
+    assert.equal(blind.sources.marketing_ready.ok, false);
+    assert.match(blind.sources.marketing_ready.error ?? '', /render_marketing_ready/);
+    assert.deepEqual(filterLibrary(blind.items, { ready: true }), []);
+    markTableFails = false;
+
+    // The body of a request to mark: all three fields, of their kinds, or nothing.
+    assert.deepEqual(parseReadyRequest({ id: ' r:abc ', ready: true, orgId: 'org-1' }), { id: 'r:abc', ready: true, orgId: 'org-1' });
+    assert.deepEqual(parseReadyRequest({ id: 'r:abc', ready: false, orgId: 'org-1' }), { id: 'r:abc', ready: false, orgId: 'org-1' });
+    assert.equal(parseReadyRequest({ id: 'r:abc', ready: 'true', orgId: 'org-1' }), null, '"true" as text is not a yes');
+    assert.equal(parseReadyRequest({ id: '', ready: true, orgId: 'org-1' }), null);
+    assert.equal(parseReadyRequest({ id: '   ', ready: true, orgId: 'org-1' }), null);
+    assert.equal(parseReadyRequest({ ready: true, orgId: 'org-1' }), null);
+    assert.equal(parseReadyRequest({ id: 'r:abc', ready: true }), null, 'no organization: nothing is marked');
+    assert.equal(parseReadyRequest({ id: 'x'.repeat(201), ready: true, orgId: 'org-1' }), null);
+    assert.equal(parseReadyRequest(null), null);
+    assert.equal(parseReadyRequest('mark it'), null);
+    assert.equal(parseReadyRequest([ 'r:abc', true, 'org-1' ]), null);
+
+    // `ready` in the address of a listing.
+    assert.equal(parseReady('1'), true);
+    assert.equal(parseReady('true'), true);
+    assert.equal(parseReady('0'), false);
+    assert.equal(parseReady('false'), false);
+    assert.equal(parseReady('yes'), undefined, 'a word that is not 1 or 0 is no choice: the whole list, not an empty one');
+    assert.equal(parseReady(''), undefined);
+    assert.equal(parseReady(null), undefined);
+
+    // A request from another site is not the button in the gallery.
+    assert.equal(originAllowed('https://portal.empowerbuilding.ai', 'https://portal.empowerbuilding.ai'), true);
+    assert.equal(originAllowed('https://portal.empowerbuilding.ai', undefined), true, 'the portal is known even without the setting');
+    assert.equal(originAllowed('https://portal.empowerbuilding.ai', 'https://portal.empowerbuilding.ai/'), true, 'a slash at the end of the setting is nothing');
+    assert.equal(originAllowed('https://portal.empowerbuilding.ai/', 'https://portal.empowerbuilding.ai'), false, 'an origin is written without a slash');
+    assert.equal(originAllowed(null, undefined), true, 'no origin named: judged by who is signed in');
+    assert.equal(originAllowed(undefined, undefined), true);
+    assert.equal(originAllowed('https://evil.test', 'https://portal.empowerbuilding.ai'), false);
+    assert.equal(originAllowed('https://portal.empowerbuilding.ai.evil.test', 'https://portal.empowerbuilding.ai'), false);
+    assert.equal(originAllowed('http://portal.empowerbuilding.ai', 'https://portal.empowerbuilding.ai'), false, 'the plain address is not the portal');
+    assert.equal(originAllowed('https://preview.example.test', 'https://portal.empowerbuilding.ai'), false);
+    assert.equal(originAllowed('https://staging.example.test', 'https://staging.example.test'), true, 'another address set for the app is its own');
+  }
 }
 
-console.log('test-render-library: 11 checks passed');
+console.log('test-render-library: 12 checks passed');

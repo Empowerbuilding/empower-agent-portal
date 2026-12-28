@@ -23,11 +23,16 @@ type LibraryRow = {
   title: string;
   prompt: string | null;
   favorite: boolean;
+  /** Marked "Marketing ready": the ones Esry takes for ads and posts. */
+  ready: boolean;
   created_at: string;
 };
+type LibraryCounts = Record<LibraryKind, number> & { total: number };
 type LibraryReply = {
   ok: true;
-  counts: Record<LibraryKind, number> & { total: number };
+  counts: LibraryCounts;
+  // Of the items marked "Marketing ready", by kind.
+  ready_counts: LibraryCounts;
   sources: Record<string, LibrarySource>;
   total: number;
   items: LibraryRow[];
@@ -74,15 +79,23 @@ export default function GalleryPage() {
   const [marketingOnly, setMarketingOnly] = useState(false);
   const [search, setSearch] = useState('');
 
-  // All renders tab (Mitchell + Michael only)
+  // The list of submitted renders with its review statuses is what the other logins see.
   const [activeTab, setActiveTab] = useState<'submitted' | 'all'>('submitted');
+  // Mitchell and Michael get the whole gallery in two tabs ( Mitch, 2026-12-27, 10:38 PM: "all
+  // that we need is to be able to mark the images we like in that gallery as marketing ready ...
+  // all the other tabs other than marketing ready ... arent really needed" ):
+  //   All renders — everything, with a "Marketing ready" button on each item;
+  //   Marketing ready — only what was marked, and the list Esry takes from.
+  const [libTab, setLibTab] = useState<'all' | 'ready'>('all');
   const [allRenders, setAllRenders] = useState<LibraryRow[]>([]);
   const [allRendersLoading, setAllRendersLoading] = useState(false);
   // What the library holds in all (counts on the kind chips), how many the filter leaves, and why
   // a source is missing when one is.
   const [allKind, setAllKind] = useState<'all' | LibraryKind>('all');
   const [allTotal, setAllTotal] = useState(0);
-  const [allCounts, setAllCounts] = useState<LibraryReply['counts'] | null>(null);
+  const [allCounts, setAllCounts] = useState<LibraryCounts | null>(null);
+  const [allReadyCounts, setAllReadyCounts] = useState<LibraryCounts | null>(null);
+  const [marking, setMarking] = useState<string | null>(null);
   const [allSources, setAllSources] = useState<LibraryReply['sources'] | null>(null);
   const [allError, setAllError] = useState<string | null>(null);
   const allRendersRef = useRef<LibraryRow[]>([]);
@@ -148,27 +161,33 @@ export default function GalleryPage() {
     const shown = allRendersRef.current.length;
     if (append) setAllRendersLoading(true);
     else if (!background) setAllRendersLoading(true);
+    // Only the newest request may fill the page: an older answer that arrives late (a refresh
+    // that started before a mark was saved) would put the page back as it was.
+    const seq = ++loadSeqRef.current;
     try {
       const offset = append ? shown : 0;
       const limit = append ? ALL_PAGE : Math.min(2000, Math.max(ALL_PAGE, shown));
-      const r = await fetch(`/api/renders/library?orgId=${orgId}&limit=${limit}&offset=${offset}${allKind !== 'all' ? `&kind=${allKind}` : ''}`);
+      const r = await fetch(`/api/renders/library?orgId=${orgId}&limit=${limit}&offset=${offset}${allKind !== 'all' ? `&kind=${allKind}` : ''}${libTab === 'ready' ? '&ready=1' : ''}`);
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.error || `The gallery answered ${r.status}`);
+      if (seq !== loadSeqRef.current) return;
       const reply = d as LibraryReply;
       setAllRenders(prev => (append ? [...prev, ...reply.items] : reply.items));
       setAllTotal(reply.total);
       setAllCounts(reply.counts);
+      setAllReadyCounts(reply.ready_counts);
       setAllSources(reply.sources);
       setAllError(null);
     } catch (e: any) {
       // keep existing data on failed background refresh
       if (!background) setAllError(e.message || 'The gallery could not be read');
     } finally {
-      if (append || !background) setAllRendersLoading(false);
+      if ((append || !background) && seq === loadSeqRef.current) setAllRendersLoading(false);
     }
-  }, [orgId, allKind]);
+  }, [orgId, allKind, libTab]);
 
   useEffect(() => { allRendersRef.current = allRenders; }, [allRenders]);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => { loadRenders(); }, [loadRenders]);
 
@@ -176,20 +195,48 @@ export default function GalleryPage() {
   const allLoadedOnce = useRef(false);
   // The kind of the last load: a new kind starts the list over, with the spinner.
   const lastKindRef = useRef<'all' | LibraryKind>('all');
+  const lastTabRef = useRef<'all' | 'ready'>('all');
   useEffect(() => {
-    if (activeTab !== 'all' || !orgId) return;
-    const kindChanged = lastKindRef.current !== allKind;
+    if (!canSeeAllRenders || !orgId) return;
+    const changed = lastKindRef.current !== allKind || lastTabRef.current !== libTab;
     lastKindRef.current = allKind;
-    if (kindChanged) setAllRenders([]);
-    loadAllRenders(allLoadedOnce.current && !kindChanged);
+    lastTabRef.current = libTab;
+    if (changed) setAllRenders([]);
+    loadAllRenders(allLoadedOnce.current && !changed);
     allLoadedOnce.current = true;
-  }, [activeTab, orgId, allKind, loadAllRenders]);
+  }, [canSeeAllRenders, orgId, allKind, libTab, loadAllRenders]);
+
+  // Mark one item "Marketing ready", or take the mark back. The button changes at once; if the
+  // mark was not saved it changes back and says so.
+  const toggleReady = async (r: LibraryRow) => {
+    if (!orgId || marking) return;
+    const next = !r.ready;
+    setMarking(r.id);
+    setAllRenders(prev => prev.map(x => (x.id === r.id ? { ...x, ready: next } : x)));
+    try {
+      const res = await fetch('/api/renders/ready', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: r.id, ready: next, orgId }),
+      });
+      const d = await res.json().catch(() => null);
+      if (!res.ok || !d?.ok) throw new Error(d?.error || d?.detail || `The gallery answered ${res.status}`);
+      showToast(next ? '📣 Marked as marketing ready' : 'Removed from marketing ready');
+      // The counts and the Marketing ready tab follow the saved mark.
+      loadAllRenders(true);
+    } catch (e: any) {
+      setAllRenders(prev => prev.map(x => (x.id === r.id ? { ...x, ready: !next } : x)));
+      showToast(e.message || 'The mark could not be saved', false);
+    } finally {
+      setMarking(null);
+    }
+  };
 
   // Live updates: poll every 30s while visible + refetch when tab regains visibility
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState !== 'visible') return;
-      if (activeTab === 'all') loadAllRenders(true);
+      if (canSeeAllRenders) loadAllRenders(true);
       else loadRenders(true);
     };
     const interval = setInterval(refresh, 30000);
@@ -199,14 +246,14 @@ export default function GalleryPage() {
       clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [activeTab, loadAllRenders, loadRenders]);
+  }, [canSeeAllRenders, loadAllRenders, loadRenders]);
 
   // Instant push updates — no waiting on the 30s poll:
   // 1. broadcast ping 'render-updates' fired by a DB trigger in the render tool
   //    the moment a new render row is created → refresh the All tab live
   // 2. postgres_changes on render_gallery → refresh the Submitted tab live
-  const activeTabRef = useRef(activeTab);
-  useEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
+  const canSeeAllRef = useRef(false);
+  useEffect(() => { canSeeAllRef.current = canSeeAllRenders; }, [canSeeAllRenders]);
   const pingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (!orgId) return;
@@ -216,7 +263,7 @@ export default function GalleryPage() {
       pingTimer.current = setTimeout(() => {
         pingTimer.current = null;
         // Only refresh live when the All tab is open — tab activation already refetches
-        if (activeTabRef.current === 'all') loadAllRenders(true);
+        if (canSeeAllRef.current) loadAllRenders(true);
       }, 1000);
     };
     const sub = supabase
@@ -230,7 +277,7 @@ export default function GalleryPage() {
       supabase.removeChannel(sub);
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orgId, loadAllRenders, loadRenders]);
+  }, [orgId, canSeeAllRenders, loadAllRenders, loadRenders]);
 
   // A source that could not be read is named on the page, so a missing part is seen and not guessed.
   const LIBRARY_SOURCE_LABELS: Record<string, string> = {
@@ -238,6 +285,7 @@ export default function GalleryPage() {
     cloudinary_videos: 'the Cloudinary videos',
     cloudinary_cards: 'the Cloudinary concept cards',
     catalog_cards: 'the catalog concept cards',
+    marketing_ready: 'the marketing-ready marks',
   };
   const allBrokenSources = Object.entries(allSources ?? {})
     .filter(([, status]) => !status.ok)
@@ -332,11 +380,19 @@ export default function GalleryPage() {
           <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 700, fontSize: 16, color: 'var(--text)' }}>🖼️ Render Gallery</div>
             <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
-              {isInternal ? 'All submitted renders' : 'Your submitted renders'}
+              {canSeeAllRenders
+                ? 'Mark the good ones marketing ready — Esry takes those'
+                : isInternal ? 'All submitted renders' : 'Your submitted renders'}
             </div>
           </div>
           {canSeeAllRenders && (
             <div style={{ display: 'flex', gap: 0, border: '1px solid var(--border)', borderRadius: 7, overflow: 'hidden' }}>
+              <button onClick={() => setLibTab('ready')} style={{ padding: '6px 12px', fontSize: 12, fontWeight: libTab === 'ready' ? 700 : 400, background: libTab === 'ready' ? 'var(--accent)' : 'var(--surface)', color: libTab === 'ready' ? '#fff' : 'var(--muted)', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                📣 Marketing ready{allReadyCounts ? ` ${allReadyCounts.total.toLocaleString('en-US')}` : ''}
+              </button>
+              <button onClick={() => setLibTab('all')} style={{ padding: '6px 12px', fontSize: 12, fontWeight: libTab === 'all' ? 700 : 400, background: libTab === 'all' ? 'var(--accent)' : 'var(--surface)', color: libTab === 'all' ? '#fff' : 'var(--muted)', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                All renders
+              </button>
               <button onClick={() => setActiveTab('submitted')} style={{ padding: '6px 12px', fontSize: 12, fontWeight: activeTab === 'submitted' ? 700 : 400, background: activeTab === 'submitted' ? 'var(--accent)' : 'var(--surface)', color: activeTab === 'submitted' ? '#fff' : 'var(--muted)', border: 'none', cursor: 'pointer' }}>Submitted</button>
               <button onClick={() => setActiveTab('all')} style={{ padding: '6px 12px', fontSize: 12, fontWeight: activeTab === 'all' ? 700 : 400, background: activeTab === 'all' ? 'var(--accent)' : 'var(--surface)', color: activeTab === 'all' ? '#fff' : 'var(--muted)', border: 'none', cursor: 'pointer' }}>All Renders</button>
             </div>
@@ -344,7 +400,8 @@ export default function GalleryPage() {
         </div>
       </div>
 
-      {/* Filters */}
+      {/* Filters of the list of submitted renders — the other logins */}
+      {!canSeeAllRenders && (
       <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--border)', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
         <input
           value={search}
@@ -377,15 +434,18 @@ export default function GalleryPage() {
           )}
         </div>
       </div>
+      )}
 
-      {/* All Renders — the whole library for Mitchell + Michael: every account of the Render
-          Studio, the Cloudinary videos and every concept card (lib/render-library.ts) */}
-      {activeTab === 'all' && canSeeAllRenders && (
+      {/* The whole gallery for Mitchell + Michael: every account of the Render Studio, the
+          Cloudinary videos and every concept card (lib/render-library.ts), all of it or only what
+          is marked "Marketing ready" */}
+      {canSeeAllRenders && (
         <div style={{ flex: 1, overflow: 'auto', padding: '16px' }}>
           {/* What the library holds, and what is asked for */}
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
             {(['all', 'picture', 'video', 'concept_card'] as const).map(k => {
-              const n = allCounts ? (k === 'all' ? allCounts.total : allCounts[k]) : null;
+              const counts = libTab === 'ready' ? allReadyCounts : allCounts;
+              const n = counts ? (k === 'all' ? counts.total : counts[k]) : null;
               const on = allKind === k;
               return (
                 <button key={k} onClick={() => setAllKind(k)} style={{
@@ -414,7 +474,11 @@ export default function GalleryPage() {
             <div style={{ color: 'var(--muted)', textAlign: 'center', marginTop: 60, fontSize: 14 }}>Loading…</div>
           ) : allRenders.length === 0 ? (
             allError ? null : (
-              <div style={{ color: 'var(--muted)', textAlign: 'center', marginTop: 60, fontSize: 14 }}>Nothing in the gallery for this choice.</div>
+              <div style={{ color: 'var(--muted)', textAlign: 'center', marginTop: 60, fontSize: 14 }}>
+                {libTab === 'ready'
+                  ? 'Nothing is marked marketing ready yet. Open All renders and press the button under the good ones.'
+                  : 'Nothing in the gallery for this choice.'}
+              </div>
             )
           ) : (
             <>
@@ -437,7 +501,8 @@ export default function GalleryPage() {
                       ) : (
                         <div style={{ position: 'relative', aspectRatio: '4/3', overflow: 'hidden', cursor: 'zoom-in', background: '#111' }} onClick={() => setLightbox(r.url)}>
                           <img src={r.url} alt={r.title || 'render'} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                          {r.favorite && <div style={{ position: 'absolute', top: 5, right: 5, fontSize: 14 }}>⭐</div>}
+                          {r.ready && <div style={{ position: 'absolute', top: 5, right: 5, background: '#22c55e', color: '#fff', fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 10 }}>📣</div>}
+                          {r.favorite && !r.ready && <div style={{ position: 'absolute', top: 5, right: 5, fontSize: 14 }}>⭐</div>}
                           {r.kind === 'concept_card' && <div style={{ position: 'absolute', bottom: 5, left: 5, background: 'rgba(0,0,0,0.6)', color: '#fff', fontSize: 10, padding: '2px 6px', borderRadius: 6 }}>Concept card</div>}
                         </div>
                       )}
@@ -449,24 +514,22 @@ export default function GalleryPage() {
                         )}
                       </div>
                       <div style={{ padding: '0 8px 8px', display: 'flex', gap: 5 }}>
-                        {r.kind === 'picture' && r.source === 'render_studio' && (
-                          <button onClick={async () => {
-                            try {
-                              const { error } = await supabase.from('render_gallery').upsert({
-                                image_url: r.url,
-                                created_by: r.account || 'Unknown',
-                                org_id: orgId,
-                                plan_name: null,
-                                client_name: null,
-                                status: 'pending_review',
-                                marketing_approved: false,
-                              }, { onConflict: 'image_url' });
-                              if (error) throw error;
-                              showToast('Submitted for review ✅');
-                            } catch (e: any) { showToast(e.message, false); }
-                          }} style={{ flex: 1, background: 'rgba(234,179,8,0.15)', border: '1px solid #eab308', color: '#eab308', padding: '5px 0', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontWeight: 600 }}>✅ Submit</button>
-                        )}
-                        <button onClick={openFile} style={{ flex: r.kind === 'picture' && r.source === 'render_studio' ? undefined : 1, background: 'var(--accent)', border: 'none', color: '#fff', padding: '5px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontWeight: 600 }}>↓</button>
+                        <button
+                          onClick={() => toggleReady(r)}
+                          disabled={marking === r.id}
+                          aria-pressed={r.ready}
+                          title={r.ready ? 'Take back the mark' : 'Mark it marketing ready: Esry takes the marked ones for ads and posts'}
+                          style={{
+                            flex: 1, padding: '5px 0', borderRadius: 5, fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap',
+                            cursor: marking === r.id ? 'wait' : 'pointer',
+                            background: r.ready ? 'rgba(34,197,94,0.15)' : 'rgba(234,179,8,0.15)',
+                            border: r.ready ? '1px solid #22c55e' : '1px solid #eab308',
+                            color: r.ready ? '#22c55e' : '#eab308',
+                            opacity: marking === r.id ? 0.6 : 1,
+                          }}>
+                          {r.ready ? '📣 Marketing ready' : '📣 Mark marketing ready'}
+                        </button>
+                        <button onClick={openFile} title="Open the file" style={{ background: 'var(--accent)', border: 'none', color: '#fff', padding: '5px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontWeight: 600 }}>↓</button>
                       </div>
                     </div>
                   );
@@ -483,8 +546,8 @@ export default function GalleryPage() {
           )}
         </div>
       )}
-      {/* Submitted renders grid */}
-      {activeTab === 'submitted' && (
+      {/* Submitted renders grid — the other logins */}
+      {activeTab === 'submitted' && !canSeeAllRenders && (
       <div style={{ flex: 1, overflow: 'auto', padding: '16px' }}>
         {loading ? (
           <div style={{ color: 'var(--muted)', textAlign: 'center', marginTop: 60, fontSize: 14 }}>Loading…</div>

@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient as createPortalClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
-import { createClient } from '@supabase/supabase-js';
+import { libraryDepsFromEnv } from '@/lib/render-library-deps';
 import {
   countByAccount,
   countByKind,
@@ -9,6 +8,7 @@ import {
   loadRenderLibrary,
   parseLimit,
   parseOffset,
+  parseReady,
   parseSince,
   sessionMayReadLibrary,
   tokenMatches,
@@ -22,8 +22,8 @@ import {
 //   - an agent, with `Authorization: Bearer <RENDER_LIBRARY_TOKEN>` (Esry reads it this way);
 //   - Mitchell or Michael, signed in to the portal, with `orgId` of their organization.
 // Everything else is refused. The list is the same for both; nothing here writes.
-
-const RENDER_TOOL_URL = 'https://weqooskgyaeryoekbhzi.supabase.co';
+// `ready=1` gives only what is marked "Marketing ready" — the list Esry takes for ads and posts
+// (Mitch, 2026-12-27, 10:38 PM); marking is done by POST /api/renders/ready.
 
 export async function GET(req: NextRequest) {
   // ── Who is asking ────────────────────────────────────────────────────────
@@ -59,22 +59,13 @@ export async function GET(req: NextRequest) {
     since: parseSince(p.get('since')),
     q: p.get('q') ?? undefined,
     favorites: p.get('favorites') === '1' || p.get('favorites') === 'true',
+    ready: parseReady(p.get('ready')),
   };
 
-  // ── The four sources ─────────────────────────────────────────────────────
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
-  const cloudKey = process.env.CLOUDINARY_API_KEY;
-  const cloudSecret = process.env.CLOUDINARY_API_SECRET;
-  const crmUrl = process.env.CRM_SUPABASE_URL;
-  const crmKey = process.env.CRM_SUPABASE_KEY;
+  // ── The sources ───────────────────────────────────────────────────────────
   let library;
   try {
-    library = await loadRenderLibrary({
-      admin: createAdminClient(),
-      renderClient: createClient(RENDER_TOOL_URL, process.env.RENDER_TOOL_SERVICE_KEY || ''),
-      cloudinary: cloudName && cloudKey && cloudSecret ? { cloud: cloudName, key: cloudKey, secret: cloudSecret } : null,
-      catalog: crmUrl && crmKey ? { crmUrl, crmKey } : null,
-    });
+    library = await loadRenderLibrary(libraryDepsFromEnv());
   } catch (err) {
     return NextResponse.json({ error: 'The library could not be read', detail: err instanceof Error ? err.message : String(err) }, { status: 502 });
   }
@@ -88,6 +79,8 @@ export async function GET(req: NextRequest) {
       generated_at: new Date().toISOString(),
       access: isAgent ? 'agent' : 'session',
       counts: countByKind(library.items),
+      // What is marked "Marketing ready", of each kind.
+      ready_counts: countByKind(library.items.filter((i) => i.ready)),
       accounts: countByAccount(library.items),
       sources: library.sources,
       total: matching.length,

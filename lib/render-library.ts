@@ -38,6 +38,8 @@ export interface LibraryItem {
   title: string;
   prompt: string | null;
   favorite: boolean;
+  /** Marked "Marketing ready" in the gallery: the ones Esry takes for ads and posts. */
+  ready: boolean;
   created_at: string;
 }
 
@@ -74,6 +76,8 @@ export interface LibraryFilters {
   since?: string;
   q?: string;
   favorites?: boolean;
+  /** Only what is marked "Marketing ready" (true), or only what is not (false). */
+  ready?: boolean;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -122,6 +126,7 @@ export function itemFromRender(row: RenderRow, nameById: Record<string, string> 
     title: kind === 'video' && row.original_image_url && row.enhanced_image_url ? 'Video made in the Render Studio' : titleFromPrompt(row.prompt),
     prompt: row.prompt ?? null,
     favorite: row.is_favorited === true,
+    ready: false,
     created_at: row.created_at,
   };
 }
@@ -146,6 +151,7 @@ export function itemFromCloudinaryVideo(res: CloudResource): LibraryItem {
     title: folder ? `Video — ${folder.replace(/\//g, ' ')}` : 'Video',
     prompt: null,
     favorite: false,
+    ready: false,
     created_at: res.created_at,
   };
 }
@@ -161,6 +167,7 @@ export function itemFromCloudinaryCard(res: CloudResource): LibraryItem {
     title: 'Concept card',
     prompt: null,
     favorite: false,
+    ready: false,
     created_at: res.created_at,
   };
 }
@@ -197,6 +204,7 @@ export function catalogCards(folders: CatalogFolder[], publicBase: string): Libr
       title: `${planTitle(folder)} — concept card${n > 0 ? ` v${n}` : ''}`,
       prompt: null,
       favorite: false,
+      ready: false,
       created_at: best.updated_at,
     });
   }
@@ -286,9 +294,28 @@ export function filterLibrary(items: LibraryItem[], f: LibraryFilters): LibraryI
     if (type && (item.type ?? '').toLowerCase() !== type) return false;
     if (f.since && item.created_at.slice(0, 10) < f.since) return false;
     if (f.favorites && !item.favorite) return false;
+    if (f.ready === true && !item.ready) return false;
+    if (f.ready === false && item.ready) return false;
     if (q && !`${item.title} ${item.prompt ?? ''} ${item.account}`.toLowerCase().includes(q)) return false;
     return true;
   });
+}
+
+/**
+ * May a request that says it comes from `origin` change the marks? Only the portal's own address;
+ * a request that names no origin (a test, a command line) is judged by who is signed in.
+ */
+export function originAllowed(origin: string | null | undefined, appUrl: string | null | undefined): boolean {
+  if (!origin) return true;
+  const own = (appUrl || '').trim().replace(/\/+$/, '');
+  return origin === 'https://portal.empowerbuilding.ai' || (!!own && origin === own);
+}
+
+/** `ready` as asked: `1` or `true` for the marked only, `0` or `false` for the rest, else no choice. */
+export function parseReady(raw: string | null): boolean | undefined {
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  return undefined;
 }
 
 export const LIBRARY_DEFAULT_LIMIT = 200;
@@ -363,6 +390,8 @@ export interface LibrarySources {
   cloudinary_videos: SourceStatus;
   cloudinary_cards: SourceStatus;
   catalog_cards: SourceStatus;
+  /** The marks "Marketing ready": count is how many marked items are in the list. */
+  marketing_ready: SourceStatus;
 }
 
 export interface LibraryResult {
@@ -541,6 +570,7 @@ export async function loadRenderLibrary(deps: LibraryDeps, cache: ExtrasCache = 
     cloudinary_videos: { ok: false, count: 0, error: 'not configured' },
     cloudinary_cards: { ok: false, count: 0, error: 'not configured' },
     catalog_cards: { ok: false, count: 0, error: 'not configured' },
+    marketing_ready: { ok: false, count: 0, error: 'not read' },
   };
 
   let extras: LibraryItem[];
@@ -579,7 +609,104 @@ export async function loadRenderLibrary(deps: LibraryDeps, cache: ExtrasCache = 
       resetExtrasCache(cache);
     }
   }
-  return { items: mergeLibrary(studio.items, extras), sources };
+  // The marks "Marketing ready" are read on every call: one is made or taken back in the portal
+  // and Esry asks for them a moment later. They are never kept in the cache, and the cached lists
+  // are not changed: each item gets a copy with its mark.
+  const items = mergeLibrary(studio.items, extras);
+  try {
+    const withMarks = applyReadyMarks(items, await readReadyMarks(deps.admin));
+    sources.marketing_ready = { ok: true, count: withMarks.filter((i) => i.ready).length };
+    return { items: withMarks, sources };
+  } catch (err) {
+    // Without the marks nothing can be called ready: the list goes out with none marked, and it is said.
+    sources.marketing_ready = { ok: false, count: 0, error: err instanceof Error ? err.message : String(err) };
+    return { items, sources };
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// "Marketing ready" — the items Mitchell and Michael mark, the ones Esry takes for ads and posts
+// (Mitch, 2026-12-27, 10:38 PM). Kept in the table render_marketing_ready.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ReadyMark {
+  item_key: string;
+  url: string;
+  marked_by: string | null;
+  marked_at: string | null;
+}
+
+/** Every mark. Empty when the table cannot be read — the caller is told by the source status. */
+export async function readReadyMarks(admin: SupabaseClient): Promise<ReadyMark[]> {
+  const { data, error } = await admin
+    .from('render_marketing_ready')
+    .select('item_key, url, marked_by, marked_at');
+  if (error) throw new Error(error.message);
+  return (data ?? []) as ReadyMark[];
+}
+
+/** A copy of the list with each item's mark on it. The list given is not changed (it may be the kept one). */
+export function applyReadyMarks(items: LibraryItem[], marks: ReadyMark[]): LibraryItem[] {
+  const marked = new Set(marks.map((m) => m.item_key));
+  return items.map((item) => (marked.has(dedupeKey(item)) ? { ...item, ready: true } : item));
+}
+
+/**
+ * Marks one item of the gallery "Marketing ready", or takes the mark back. The item is looked up
+ * in the gallery by its id, so a mark always belongs to a file that is in the gallery. Null when
+ * no item has that id.
+ */
+export async function setMarketingReady(
+  admin: SupabaseClient,
+  items: LibraryItem[],
+  id: string,
+  ready: boolean,
+  markedBy: string,
+): Promise<{ item: LibraryItem | null; markedBy: string }> {
+  const item = items.find((i) => i.id === id);
+  if (!item) return { item: null, markedBy };
+  const key = dedupeKey(item);
+  if (!ready) {
+    const { error } = await admin.from('render_marketing_ready').delete().eq('item_key', key);
+    if (error) throw new Error(error.message);
+    return { item: { ...item, ready: false }, markedBy };
+  }
+  // The table has its unique rule on item_key (unlike render_gallery.image_url, where the old
+  // button failed on 2026-12-27), so saving again only moves the mark.
+  const { error } = await admin.from('render_marketing_ready').upsert({
+    item_key: key,
+    item_id: item.id,
+    url: item.url,
+    kind: item.kind,
+    thumb_url: item.thumb ?? null,
+    source: item.source,
+    account: item.account || null,
+    title: item.title || null,
+    item_created_at: item.created_at || null,
+    marked_by: markedBy,
+  }, { onConflict: 'item_key' });
+  if (error) throw new Error(error.message);
+  return { item: { ...item, ready: true }, markedBy };
+}
+
+export interface ReadyRequest {
+  id: string;
+  ready: boolean;
+  orgId: string;
+}
+
+/**
+ * The body of a request to mark or unmark: `{ id, ready, orgId }`. Null when any of the three is
+ * missing or of the wrong kind, so nothing is marked on a malformed request.
+ */
+export function parseReadyRequest(body: unknown): ReadyRequest | null {
+  if (!body || typeof body !== 'object') return null;
+  const b = body as Record<string, unknown>;
+  const { id, ready, orgId } = b;
+  if (typeof id !== 'string' || !id.trim() || id.length > 200) return null;
+  if (typeof ready !== 'boolean') return null;
+  if (typeof orgId !== 'string' || !orgId.trim() || orgId.length > 80) return null;
+  return { id: id.trim(), ready, orgId: orgId.trim() };
 }
 
 /** Forgets the Cloudinary and catalog lists, so the next request reads them again. */
