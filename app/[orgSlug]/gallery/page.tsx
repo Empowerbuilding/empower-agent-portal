@@ -58,6 +58,11 @@ type LibraryReply = {
   items: LibraryRow[];
 };
 const ALL_PAGE = 200;
+// The most one refresh asks for at once. It is the same number as LIBRARY_MAX_LIMIT on the server
+// (lib/render-library.ts). A refresh asks for as many rows as are on the page, so that a list made
+// longer by "Show more" stays long. The gallery held 3,215 items on 12/28; with a maximum of
+// 2,000 every refresh after the 2,000th item took the rest of the list away again.
+const REFRESH_MAX = 10000;
 const KIND_LABELS: Record<LibraryKind, string> = { picture: 'Pictures', video: 'Videos', concept_card: 'Concept cards' };
 const LIBRARY_SOURCE_LABELS: Record<string, string> = {
   renders: 'the Render Studio table',
@@ -94,6 +99,15 @@ export default function GalleryPage() {
   const allRendersRef = useRef<LibraryRow[]>([]);
   const setAllRenders = (next: LibraryRow[]) => { allRendersRef.current = next; setAllRendersState(next); };
   const [allRendersLoading, setAllRendersLoading] = useState(false);
+  // "Show more" is loading the next page. The list stays on the page meanwhile (Mitch, 12/28,
+  // 12:10 AM: "i click on it and it laods more but it scrolls me back up to the top of the gallery
+  // so i have to scroll all the way done to see thnew ones"). The list used to be taken away and
+  // drawn again for that load; a list that is taken away leaves nothing to scroll, so it came
+  // back at its top.
+  const [loadingMore, setLoadingMore] = useState(false);
+  // The rows an unfinished "Show more" asked for. A refresh that starts meanwhile asks for them as
+  // well, so the press is not lost when its own answer is set aside for being the older one.
+  const pendingMoreRef = useRef(0);
   const [allTotal, setAllTotal] = useState(0);
   const [allCounts, setAllCounts] = useState<LibraryCounts | null>(null);
   const [allReadyCounts, setAllReadyCounts] = useState<LibraryCounts | null>(null);
@@ -140,13 +154,20 @@ export default function GalleryPage() {
   const loadAllRenders = useCallback(async (background = false, append = false) => {
     if (!orgId) return;
     const shown = allRendersRef.current.length;
-    if (append || !background) setAllRendersLoading(true);
+    if (append) {
+      pendingMoreRef.current += ALL_PAGE;
+      setLoadingMore(true);
+    } else if (!background) {
+      // Another tab or kind is a new list: it owes no page of the old one.
+      pendingMoreRef.current = 0;
+      setAllRendersLoading(true);
+    }
     // Only the newest request may fill the page: an older answer that arrives late (a refresh
     // that started before a mark was saved) would put the page back as it was.
     const seq = ++loadSeqRef.current;
     try {
       const offset = append ? shown : 0;
-      const limit = append ? ALL_PAGE : Math.min(2000, Math.max(ALL_PAGE, shown));
+      const limit = append ? ALL_PAGE : Math.min(REFRESH_MAX, Math.max(ALL_PAGE, shown) + pendingMoreRef.current);
       const r = await fetch(`/api/renders/library?orgId=${orgId}&limit=${limit}&offset=${offset}${allKind !== 'all' ? `&kind=${allKind}` : ''}${tab === 'ready' ? '&ready=1' : ''}${groupFilter ? `&group_id=${encodeURIComponent(groupFilter)}` : ''}`);
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.error || `The gallery answered ${r.status}`);
@@ -166,7 +187,11 @@ export default function GalleryPage() {
       // keep existing data on failed background refresh
       if (!background) setAllError(e instanceof Error ? e.message : 'The gallery could not be read');
     } finally {
-      if (seq === loadSeqRef.current) setAllRendersLoading(false);
+      if (seq === loadSeqRef.current) {
+        setAllRendersLoading(false);
+        setLoadingMore(false);
+        pendingMoreRef.current = 0;
+      }
     }
   }, [orgId, allKind, tab, groupFilter]);
 
@@ -482,8 +507,11 @@ export default function GalleryPage() {
             </div>
             {allRenders.length < allTotal && (
               <div style={{ textAlign: 'center', padding: '16px 0 6px' }}>
-                <button onClick={() => loadAllRenders(false, true)} disabled={allRendersLoading} style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)', padding: '7px 18px', borderRadius: 7, fontSize: 12, cursor: allRendersLoading ? 'wait' : 'pointer', fontWeight: 600 }}>
-                  Show more
+                <button
+                  onClick={() => loadAllRenders(false, true)}
+                  disabled={loadingMore}
+                  style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)', padding: '7px 18px', borderRadius: 7, fontSize: 12, cursor: loadingMore ? 'wait' : 'pointer', fontWeight: 600, opacity: loadingMore ? 0.6 : 1 }}>
+                  {loadingMore ? 'Loading…' : 'Show more'}
                 </button>
               </div>
             )}

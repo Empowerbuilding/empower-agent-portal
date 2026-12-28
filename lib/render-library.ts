@@ -351,7 +351,11 @@ export function scopeFilters(filters: LibraryFilters, wholeGallery: boolean): Li
 }
 
 export const LIBRARY_DEFAULT_LIMIT = 200;
-export const LIBRARY_MAX_LIMIT = 2000;
+/** How many items one answer holds at most. A refresh of the portal's gallery asks for as many
+ *  rows as are on its page, so that a list made longer by "Show more" stays long; the gallery
+ *  held 3,215 items on 12/28, and with 2,000 here the rest was taken away again at every refresh.
+ *  The page holds the same number (REFRESH_MAX, app/[orgSlug]/gallery/page.tsx). */
+export const LIBRARY_MAX_LIMIT = 10000;
 
 /** `limit` as asked, between 1 and the maximum; the default when absent or unreadable. */
 export function parseLimit(raw: string | null): number {
