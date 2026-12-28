@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import {
   EXTRAS_TTL_MS,
-  applyReadyMarks,
+  applyGalleryMarks,
   accountName,
   catalogCards,
   cloudinaryFileKey,
@@ -26,16 +26,22 @@ import {
   originAllowed,
   parseLimit,
   parseOffset,
-  parseReady,
+  parseFlag,
+  parsePostedRequest,
   parseReadyRequest,
   parseSince,
   planTitle,
   resetExtrasCache,
   setMarketingReady,
-  type ReadyMark,
+  type GalleryMark,
+  findItemByUrl,
+  isReadyMark,
+  setPosted,
+  POSTED_MAX_URLS,
   loadRenderLibrary,
   type ExtrasCache,
   type LibraryDeps,
+  scopeFilters,
   sessionMayReadLibrary,
   tokenMatches,
   type LibraryItem,
@@ -345,7 +351,8 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     },
   });
   const adminCalls: string[][] = [];
-  // The marks table as the database has it: rows by item_key. `markTableFails` makes it refuse.
+  // The table of marks as the database has it: one row for one item_key, with a unique rule on
+  // it. `markTableFails` makes it refuse.
   const markRows = new Map<string, Record<string, unknown>>();
   let markTableFails = false;
   const markWrites: string[] = [];
@@ -353,20 +360,44 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     from(table: string) {
       if (table === 'render_marketing_ready') {
         if (markTableFails) throw new Error('relation "render_marketing_ready" does not exist');
+        const pick = (r: Record<string, unknown>): GalleryMark => ({
+          item_key: String(r.item_key), url: String(r.url), marked_by: (r.marked_by as string) ?? null, marked_at: (r.marked_at as string) ?? null,
+          ready_at: (r.ready_at as string) ?? null, posted_at: (r.posted_at as string) ?? null, posted_by: (r.posted_by as string) ?? null,
+          posted_where: (r.posted_where as string) ?? null, posted_link: (r.posted_link as string) ?? null,
+        });
+        const write = (keys: string[], changes: Record<string, unknown> | null) => {
+          for (const k of keys) {
+            if (changes === null) markRows.delete(k);
+            // Only the columns sent are written; the others of the row stay. As in the database,
+            // a change to a row that is not there makes no row.
+            else if (markRows.has(k)) markRows.set(k, { ...markRows.get(k)!, ...changes });
+          }
+        };
+        // What `.eq()` gives: awaited as it is, or narrowed with `.is(column, null)`.
+        const tail = (keys: string[], changes: Record<string, unknown> | null, label: string) => {
+          const run = () => { markWrites.push(label); write(keys, changes); return { error: null }; };
+          return {
+            is(column: string, value: unknown) {
+              const kept = keys.filter((k) => {
+                const v = markRows.get(k)?.[column];
+                return value === null ? v === null || v === undefined : v === value;
+              });
+              return Promise.resolve({ ok: tail(kept, changes, `${label} where ${column} is null`).then(() => null) } && { error: null });
+            },
+            then(onOk: (v: unknown) => unknown) { return onOk(run()); },
+          };
+        };
         return {
-          select() {
-            return { data: [...markRows.values()].map((r) => ({ item_key: r.item_key, url: r.url, marked_by: r.marked_by, marked_at: r.marked_at })), error: null };
-          },
+          select() { return { data: [...markRows.values()].map(pick), error: null }; },
           async upsert(row: Record<string, unknown>, opts: { onConflict: string }) {
             assert.equal(opts.onConflict, 'item_key', 'the save is made on the column that has the unique rule');
             markWrites.push('upsert ' + row.item_key);
-            // The unique rule: a second save of one item_key replaces the first, it does not add a row.
-            markRows.set(String(row.item_key), { ...row, marked_at: '2026-12-27T04:40:00Z' });
+            // The unique rule: a second save of one item_key changes its row, it does not add one.
+            markRows.set(String(row.item_key), { ...(markRows.get(String(row.item_key)) ?? {}), ...row });
             return { error: null };
           },
-          delete() {
-            return { eq(_column: string, key: string) { markWrites.push('delete ' + key); markRows.delete(key); return { error: null }; } };
-          },
+          update(changes: Record<string, unknown>) { return { eq: (_column: string, key: string) => tail([key], changes, `update ${key}`) }; },
+          delete() { return { eq: (_column: string, key: string) => tail([key], null, `delete ${key}`) }; },
         };
       }
       assert.equal(table, 'portal_users');
@@ -542,17 +573,17 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     const pic = item({ id: 'r:pic', url: 'https://res.cloudinary.com/dbyz6clmj/image/upload/v1/home-designs/generated/a.jpg' });
     const vid = item({ id: 'cl:v', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/v1/v.mp4', thumb: 'https://res.cloudinary.com/dbyz6clmj/video/upload/so_0/v1/v.jpg', source: 'cloudinary_video', account: '' });
     const two = [pic, vid];
-    const mark: ReadyMark = { item_key: dedupeKey(pic), url: pic.url, marked_by: 'Mitchell', marked_at: '2026-12-27T04:40:00Z' };
-    const withMark = applyReadyMarks(two, [mark]);
+    const mark: GalleryMark = { item_key: dedupeKey(pic), url: pic.url, marked_by: 'Mitchell', marked_at: '2026-12-27T04:40:00Z', ready_at: '2026-12-27T04:40:00Z', posted_at: null, posted_by: null, posted_where: null, posted_link: null };
+    const withMark = applyGalleryMarks(two, [mark]);
     assert.deepEqual(withMark.map((i) => i.ready), [true, false], 'the mark is on its own file and on no other');
     assert.equal(two[0].ready, false, 'the list given is not changed');
     assert.notEqual(withMark[0], pic, 'a marked item is a copy');
     assert.equal(withMark[1], vid, 'an item without a mark is the same object');
-    assert.deepEqual(applyReadyMarks(two, []).map((i) => i.ready), [false, false]);
+    assert.deepEqual(applyGalleryMarks(two, []).map((i) => i.ready), [false, false]);
     // One file written two ways is one file: the mark written with a transformation is on the item without it.
     const plain = item({ id: 'r:plain', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/v12/abc.mp4' });
-    const transformed = { item_key: dedupeKey(item({ id: 'x', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/ac_none,q_auto:best/v12/abc.mp4' })), url: '', marked_by: null, marked_at: null };
-    assert.equal(applyReadyMarks([plain], [transformed])[0].ready, true);
+    const transformed: GalleryMark = { item_key: dedupeKey(item({ id: 'x', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/ac_none,q_auto:best/v12/abc.mp4' })), url: '', marked_by: null, marked_at: null, ready_at: '2026-12-27T04:40:00Z', posted_at: null, posted_by: null, posted_where: null, posted_link: null };
+    assert.equal(applyGalleryMarks([plain], [transformed])[0].ready, true);
 
     const unknown = await setMarketingReady(admin as never, first.items, 'no-such-item', true, 'Mitchell');
     assert.equal(unknown.item, null, 'an id that is not in the gallery marks nothing');
@@ -568,6 +599,8 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     assert.equal(row.kind, 'video');
     assert.equal(row.thumb_url, video.thumb, 'the still of a video is kept with its mark');
     assert.equal(row.marked_by, 'Mitchell');
+    assert.equal(typeof row.ready_at, 'string', 'the row says when it was marked ready');
+    assert.equal(row.posted_at, undefined, 'nothing is said about a post');
 
     // Inside the lifetime of the kept lists a new mark is seen at once: the marks are read on every call.
     {
@@ -620,14 +653,18 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     assert.equal(parseReadyRequest([ 'r:abc', true, 'org-1' ]), null);
 
     // `ready` in the address of a listing.
-    assert.equal(parseReady('1'), true);
-    assert.equal(parseReady('true'), true);
-    assert.equal(parseReady('0'), false);
-    assert.equal(parseReady('false'), false);
-    assert.equal(parseReady('yes'), undefined, 'a word that is not 1 or 0 is no choice: the whole list, not an empty one');
-    assert.equal(parseReady(''), undefined);
-    assert.equal(parseReady(null), undefined);
+    assert.equal(parseFlag('1'), true);
+    assert.equal(parseFlag('true'), true);
+    assert.equal(parseFlag('0'), false);
+    assert.equal(parseFlag('false'), false);
+    assert.equal(parseFlag('yes'), undefined, 'a word that is not 1 or 0 is no choice: the whole list, not an empty one');
+    assert.equal(parseFlag(''), undefined);
+    assert.equal(parseFlag(null), undefined);
 
+    // What a listing is asked for, once the caller is known.
+    assert.deepEqual(scopeFilters({ kind: 'video', posted: false }, true), { kind: 'video', posted: false }, 'who sees the whole gallery asks for what they want');
+    assert.deepEqual(scopeFilters({ kind: 'video', posted: false }, false), { kind: 'video', posted: false, ready: true }, 'another member gets the marked ones only');
+    assert.deepEqual(scopeFilters({ ready: false }, false), { ready: true }, 'even when they ask for the unmarked ones');
     // A request from another site is not the button in the gallery.
     assert.equal(originAllowed('https://portal.empowerbuilding.ai', 'https://portal.empowerbuilding.ai'), true);
     assert.equal(originAllowed('https://portal.empowerbuilding.ai', undefined), true, 'the portal is known even without the setting');
@@ -640,7 +677,108 @@ const item = (over: Partial<LibraryItem>): LibraryItem => ({
     assert.equal(originAllowed('http://portal.empowerbuilding.ai', 'https://portal.empowerbuilding.ai'), false, 'the plain address is not the portal');
     assert.equal(originAllowed('https://preview.example.test', 'https://portal.empowerbuilding.ai'), false);
     assert.equal(originAllowed('https://staging.example.test', 'https://staging.example.test'), true, 'another address set for the app is its own');
+
+    // ── "Posted" — a picture that was used is labelled, so it is not used again ──────
+    {
+      const video = first.items.find((i) => i.kind === 'video' && i.thumb)!;
+      const pic = first.items.find((i) => i.kind === 'picture' && i.source === 'render_studio')!;
+      assert.notEqual(pic.id, video.id);
+      // The table starts empty: the mark of the block above is taken back.
+      await setMarketingReady(admin as never, first.items, video.id, false, 'Mitchell');
+      assert.equal(markRows.size, 0, 'the table starts empty');
+
+      // What a row says.
+      assert.equal(isReadyMark({ ready_at: '2026-12-27T04:40:00Z', posted_at: null }), true);
+      assert.equal(isReadyMark({ ready_at: null, posted_at: null }), true, 'a row made before the column existed is the mark itself');
+      assert.equal(isReadyMark({ ready_at: null, posted_at: '2026-12-28T05:00:00Z' }), false, 'a post alone is not a mark "Marketing ready"');
+
+      // A file is found by its address, or by another writing of the same Cloudinary file.
+      assert.equal(findItemByUrl(first.items, pic.url)?.id, pic.id);
+      assert.equal(findItemByUrl(first.items, ' ' + video.url + ' ')?.id, video.id, 'spaces around an address are nothing');
+      const otherWriting = video.url.replace('/video/upload/', '/video/upload/ac_none,q_auto:best/');
+      assert.notEqual(otherWriting, video.url);
+      assert.equal(findItemByUrl(first.items, otherWriting)?.id, video.id, 'the same Cloudinary file written with a transformation');
+      assert.equal(findItemByUrl(first.items, 'https://example.test/nothing.jpg'), null);
+      assert.equal(findItemByUrl(first.items, ''), null);
+
+      // Esry marks what she used, right after the post went out.
+      const posted = await setPosted(admin as never, first.items, [pic.url, otherWriting, 'https://example.test/nothing.jpg'], true, 'Esry', { where: 'Barnhaus Facebook carousel, January 2', link: 'https://www.facebook.com/posts/1' }, () => '2026-12-28T05:00:00Z');
+      assert.deepEqual(posted.results.map((r) => !!r.item), [true, true, false], 'an address that is not in the gallery is said, and changes nothing');
+      assert.equal(posted.results[1].item?.id, video.id);
+      assert.equal(posted.results[0].item?.posted?.where, 'Barnhaus Facebook carousel, January 2');
+      assert.equal(markRows.size, 2, 'one row for each file, none for the address that is not there');
+      const picRow = markRows.get(dedupeKey(pic))!;
+      assert.equal(picRow.posted_at, '2026-12-28T05:00:00Z');
+      assert.equal(picRow.posted_by, 'Esry');
+      assert.equal(picRow.posted_where, 'Barnhaus Facebook carousel, January 2');
+      assert.equal(picRow.posted_link, 'https://www.facebook.com/posts/1');
+      assert.equal(picRow.url, pic.url, 'the row keeps the address as the gallery writes it');
+      assert.equal(picRow.ready_at, undefined, 'a post does not mark the item "Marketing ready"');
+
+      const withPosted = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => cache.at + 1000);
+      const picNow = withPosted.items.find((i) => i.id === pic.id)!;
+      const videoNow = withPosted.items.find((i) => i.id === video.id)!;
+      assert.equal(picNow.posted?.by, 'Esry');
+      assert.equal(picNow.posted?.link, 'https://www.facebook.com/posts/1');
+      assert.equal(picNow.ready, false, 'posted, and not marked ready');
+      assert.equal(videoNow.posted?.at, '2026-12-28T05:00:00Z');
+      assert.equal(withPosted.items.filter((i) => i.posted).length, 2);
+      assert.equal(withPosted.sources.marketing_ready.count, 0);
+      assert.equal(filterLibrary(withPosted.items, { posted: true }).length, 2);
+      assert.equal(filterLibrary(withPosted.items, { posted: false }).length, withPosted.items.length - 2);
+
+      // Marking it ready afterwards keeps the post.
+      await setMarketingReady(admin as never, first.items, pic.id, true, 'Mitchell');
+      assert.equal(markRows.get(dedupeKey(pic))!.posted_at, '2026-12-28T05:00:00Z', 'a mark "Marketing ready" does not erase the post');
+      const markedToo = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => cache.at + 1000);
+      const bothMarks = markedToo.items.find((i) => i.id === pic.id)!;
+      assert.equal(bothMarks.ready, true);
+      assert.equal(bothMarks.posted?.where, 'Barnhaus Facebook carousel, January 2');
+      assert.equal(markedToo.sources.marketing_ready.count, 1);
+      assert.equal(filterLibrary(markedToo.items, { ready: true, posted: false }).length, 0, 'nothing marked is left to post');
+      assert.equal(filterLibrary(markedToo.items, { ready: true, posted: true }).length, 1);
+
+      // Taking that mark back leaves the post.
+      await setMarketingReady(admin as never, first.items, pic.id, false, 'Mitchell');
+      assert.equal(markRows.size, 2, 'the row of a posted item stays');
+      assert.equal(markRows.get(dedupeKey(pic))!.posted_at, '2026-12-28T05:00:00Z');
+      assert.equal(markRows.get(dedupeKey(pic))!.ready_at, null);
+
+      // Taking the post back: a row that then says nothing goes.
+      const undone = await setPosted(admin as never, first.items, [pic.url], false, 'Esry', { where: null, link: null });
+      assert.equal(undone.results[0].item?.posted, null);
+      assert.equal(markRows.size, 1, 'not ready and no longer posted: no row');
+      assert.equal(markRows.has(dedupeKey(video)), true, 'the other file keeps its post');
+      await setPosted(admin as never, first.items, [video.url], false, 'Mitchell', { where: null, link: null });
+      assert.equal(markRows.size, 0);
+
+      // The body of a request to mark files posted.
+      assert.deepEqual(parsePostedRequest({ urls: [' https://a.test/1.jpg '], posted: true }), { urls: ['https://a.test/1.jpg'], id: null, posted: true, where: null, link: null, orgId: null });
+      assert.deepEqual(
+        parsePostedRequest({ urls: ['https://a.test/1.jpg', 'https://a.test/2.jpg'], posted: false, where: ' IG story ', link: 'https://www.instagram.com/p/1', orgId: 'org-1' }),
+        { urls: ['https://a.test/1.jpg', 'https://a.test/2.jpg'], id: null, posted: false, where: 'IG story', link: 'https://www.instagram.com/p/1', orgId: 'org-1' },
+      );
+      assert.deepEqual(parsePostedRequest({ id: ' r:abc ', posted: true, link: null }), { urls: [], id: 'r:abc', posted: true, where: null, link: null, orgId: null });
+      assert.equal(parsePostedRequest({ urls: Array.from({ length: POSTED_MAX_URLS }, (_, i) => `https://a.test/${i}.jpg`), posted: true })?.urls.length, POSTED_MAX_URLS);
+      assert.equal(parsePostedRequest({ urls: Array.from({ length: POSTED_MAX_URLS + 1 }, (_, i) => `https://a.test/${i}.jpg`), posted: true }), null, 'too many files in one request');
+      assert.equal(parsePostedRequest({ urls: [], posted: true }), null, 'no file: nothing is marked');
+      assert.equal(parsePostedRequest({ posted: true }), null);
+      assert.equal(parsePostedRequest({ urls: 'https://a.test/1.jpg', posted: true }), null, 'one address as text is not a list');
+      assert.equal(parsePostedRequest({ urls: [1], posted: true }), null);
+      assert.equal(parsePostedRequest({ urls: ['notaurl'], posted: true }), null, 'an address starts with http');
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/with space.jpg'], posted: true }), null);
+      assert.equal(parsePostedRequest({ urls: [''], posted: true }), null);
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'], posted: 'true' }), null, '"true" as text is not a yes');
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'] }), null, 'no yes or no: nothing is marked');
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'], posted: true, link: 'not an address' }), null, 'a link is an address or nothing');
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'], posted: true, link: 5 }), null);
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'], posted: true, link: '' })?.link, null, 'an empty link is no link');
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'], posted: true, where: 5 }), null, 'where is a few words');
+      assert.equal(parsePostedRequest({ urls: ['https://a.test/1.jpg'], posted: true, where: '' })?.where, null);
+      assert.equal(parsePostedRequest(null), null);
+      assert.equal(parsePostedRequest('posted'), null);
+    }
   }
 }
 
-console.log('test-render-library: 12 checks passed');
+console.log('test-render-library: 13 checks passed');

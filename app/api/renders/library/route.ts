@@ -8,8 +8,9 @@ import {
   loadRenderLibrary,
   parseLimit,
   parseOffset,
-  parseReady,
+  parseFlag,
   parseSince,
+  scopeFilters,
   sessionMayReadLibrary,
   tokenMatches,
 } from '@/lib/render-library';
@@ -20,14 +21,20 @@ import {
 //
 // Who may read it:
 //   - an agent, with `Authorization: Bearer <RENDER_LIBRARY_TOKEN>` (Esry reads it this way);
-//   - Mitchell or Michael, signed in to the portal, with `orgId` of their organization.
-// Everything else is refused. The list is the same for both; nothing here writes.
+//   - Mitchell or Michael, signed in to the portal, with `orgId` of their organization;
+//   - any other member of an organization with the gallery, signed in the same way, who gets
+//     only what is marked "Marketing ready" and no count of the rest.
+// Everything else is refused. Nothing here writes.
 // `ready=1` gives only what is marked "Marketing ready" — the list Esry takes for ads and posts
 // (Mitch, 2026-12-27, 10:38 PM); marking is done by POST /api/renders/ready.
+// `posted=0` leaves out what was used in a post already (Mitch, 2026-12-27, 11:10 PM); that mark
+// is made by POST /api/renders/posted.
 
 export async function GET(req: NextRequest) {
   // ── Who is asking ────────────────────────────────────────────────────────
   const isAgent = tokenMatches(req.headers.get('authorization'), process.env.RENDER_LIBRARY_TOKEN);
+  // Who sees the whole gallery: an agent, Mitchell or Michael.
+  let fullAccess = isAgent;
   if (!isAgent) {
     const supabase = await createPortalClient();
     const { data: { user } } = await supabase.auth.getUser();
@@ -43,9 +50,8 @@ export async function GET(req: NextRequest) {
       .eq('org_id', orgId)
       .single();
 
-    if (!portalUser || !sessionMayReadLibrary(portalUser.name)) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
+    if (!portalUser) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    fullAccess = sessionMayReadLibrary(portalUser.name);
   }
 
   // ── What is asked for ────────────────────────────────────────────────────
@@ -59,8 +65,11 @@ export async function GET(req: NextRequest) {
     since: parseSince(p.get('since')),
     q: p.get('q') ?? undefined,
     favorites: p.get('favorites') === '1' || p.get('favorites') === 'true',
-    ready: parseReady(p.get('ready')),
+    ready: parseFlag(p.get('ready')),
+    posted: parseFlag(p.get('posted')),
   };
+  // Another member of the organization sees what is marked "Marketing ready", whatever was asked.
+  const scoped = scopeFilters(filters, fullAccess);
 
   // ── The sources ───────────────────────────────────────────────────────────
   let library;
@@ -70,7 +79,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'The library could not be read', detail: err instanceof Error ? err.message : String(err) }, { status: 502 });
   }
 
-  const matching = filterLibrary(library.items, filters);
+  const matching = filterLibrary(library.items, scoped);
   const page = matching.slice(offset, offset + limit);
 
   return NextResponse.json(
@@ -78,10 +87,12 @@ export async function GET(req: NextRequest) {
       ok: true,
       generated_at: new Date().toISOString(),
       access: isAgent ? 'agent' : 'session',
-      counts: countByKind(library.items),
-      // What is marked "Marketing ready", of each kind.
+      // Of the whole gallery: only for those who may see it.
+      counts: fullAccess ? countByKind(library.items) : null,
+      accounts: fullAccess ? countByAccount(library.items) : [],
+      // What is marked "Marketing ready", of each kind; and how many of those were used in a post.
       ready_counts: countByKind(library.items.filter((i) => i.ready)),
-      accounts: countByAccount(library.items),
+      posted_count: library.items.filter((i) => i.ready && i.posted).length,
       sources: library.sources,
       total: matching.length,
       offset,

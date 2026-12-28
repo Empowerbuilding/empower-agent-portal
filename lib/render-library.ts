@@ -40,6 +40,8 @@ export interface LibraryItem {
   favorite: boolean;
   /** Marked "Marketing ready" in the gallery: the ones Esry takes for ads and posts. */
   ready: boolean;
+  /** Used in a post (when, by whom, where), so it is not used again. Null when it was not. */
+  posted: PostedInfo | null;
   created_at: string;
 }
 
@@ -78,6 +80,8 @@ export interface LibraryFilters {
   favorites?: boolean;
   /** Only what is marked "Marketing ready" (true), or only what is not (false). */
   ready?: boolean;
+  /** Only what was used in a post (true), or only what was not (false). */
+  posted?: boolean;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -127,6 +131,7 @@ export function itemFromRender(row: RenderRow, nameById: Record<string, string> 
     prompt: row.prompt ?? null,
     favorite: row.is_favorited === true,
     ready: false,
+    posted: null,
     created_at: row.created_at,
   };
 }
@@ -152,6 +157,7 @@ export function itemFromCloudinaryVideo(res: CloudResource): LibraryItem {
     prompt: null,
     favorite: false,
     ready: false,
+    posted: null,
     created_at: res.created_at,
   };
 }
@@ -168,6 +174,7 @@ export function itemFromCloudinaryCard(res: CloudResource): LibraryItem {
     prompt: null,
     favorite: false,
     ready: false,
+    posted: null,
     created_at: res.created_at,
   };
 }
@@ -205,6 +212,7 @@ export function catalogCards(folders: CatalogFolder[], publicBase: string): Libr
       prompt: null,
       favorite: false,
       ready: false,
+    posted: null,
       created_at: best.updated_at,
     });
   }
@@ -296,26 +304,20 @@ export function filterLibrary(items: LibraryItem[], f: LibraryFilters): LibraryI
     if (f.favorites && !item.favorite) return false;
     if (f.ready === true && !item.ready) return false;
     if (f.ready === false && item.ready) return false;
+    if (f.posted === true && !item.posted) return false;
+    if (f.posted === false && item.posted) return false;
     if (q && !`${item.title} ${item.prompt ?? ''} ${item.account}`.toLowerCase().includes(q)) return false;
     return true;
   });
 }
 
 /**
- * May a request that says it comes from `origin` change the marks? Only the portal's own address;
- * a request that names no origin (a test, a command line) is judged by who is signed in.
+ * What a listing is asked for, once the caller is known. Another member of the organization
+ * (not Mitchell or Michael, not an agent) sees what is marked "Marketing ready" whatever was
+ * asked for: the rest of the gallery is not theirs to list.
  */
-export function originAllowed(origin: string | null | undefined, appUrl: string | null | undefined): boolean {
-  if (!origin) return true;
-  const own = (appUrl || '').trim().replace(/\/+$/, '');
-  return origin === 'https://portal.empowerbuilding.ai' || (!!own && origin === own);
-}
-
-/** `ready` as asked: `1` or `true` for the marked only, `0` or `false` for the rest, else no choice. */
-export function parseReady(raw: string | null): boolean | undefined {
-  if (raw === '1' || raw === 'true') return true;
-  if (raw === '0' || raw === 'false') return false;
-  return undefined;
+export function scopeFilters(filters: LibraryFilters, wholeGallery: boolean): LibraryFilters {
+  return wholeGallery ? filters : { ...filters, ready: true };
 }
 
 export const LIBRARY_DEFAULT_LIMIT = 200;
@@ -614,7 +616,7 @@ export async function loadRenderLibrary(deps: LibraryDeps, cache: ExtrasCache = 
   // are not changed: each item gets a copy with its mark.
   const items = mergeLibrary(studio.items, extras);
   try {
-    const withMarks = applyReadyMarks(items, await readReadyMarks(deps.admin));
+    const withMarks = applyGalleryMarks(items, await readGalleryMarks(deps.admin));
     sources.marketing_ready = { ok: true, count: withMarks.filter((i) => i.ready).length };
     return { items: withMarks, sources };
   } catch (err) {
@@ -623,58 +625,79 @@ export async function loadRenderLibrary(deps: LibraryDeps, cache: ExtrasCache = 
     return { items, sources };
   }
 }
+/** Forgets the Cloudinary and catalog lists, so the next request reads them again. */
+export function resetExtrasCache(cache: ExtrasCache = extrasCache): void {
+  cache.items = null;
+  cache.sources = null;
+  cache.at = 0;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
-// "Marketing ready" — the items Mitchell and Michael mark, the ones Esry takes for ads and posts
-// (Mitch, 2026-12-27, 10:38 PM). Kept in the table render_marketing_ready.
+// What is said about an item of the gallery, kept in the table render_marketing_ready:
+//   "Marketing ready" — marked by Mitchell or Michael; the ones Esry takes for ads and posts
+//     (Mitch, 2026-12-27, 10:38 PM: "mark the images we like in that gallery as marketing ready
+//     so that esry can pull from those only");
+//   "Posted" — used in a post; marked by Esry when she queues or publishes it, so it is not used
+//     again (Mitch, 2026-12-27, 11:10 PM: "when a picture is used and posted need to make sure its
+//     labeled so its not tried to be used again later on").
 // ─────────────────────────────────────────────────────────────────────────────
 
-export interface ReadyMark {
+/** Who and when something is used on a picture or a card; "where" and "link" say in which post. */
+export interface PostedInfo {
+  at: string;
+  by: string;
+  where: string | null;
+  link: string | null;
+}
+
+export interface GalleryMark {
   item_key: string;
   url: string;
   marked_by: string | null;
   marked_at: string | null;
+  ready_at: string | null;
+  posted_at: string | null;
+  posted_by: string | null;
+  posted_where: string | null;
+  posted_link: string | null;
 }
 
-/** Every mark. Empty when the table cannot be read — the caller is told by the source status. */
-export async function readReadyMarks(admin: SupabaseClient): Promise<ReadyMark[]> {
-  const { data, error } = await admin
-    .from('render_marketing_ready')
-    .select('item_key, url, marked_by, marked_at');
+const MARKS_TABLE = 'render_marketing_ready';
+const MARK_COLUMNS = 'item_key, url, marked_by, marked_at, ready_at, posted_at, posted_by, posted_where, posted_link';
+
+/** Every row of the table. Throws when it cannot be read — the caller tells the list so. */
+export async function readGalleryMarks(admin: SupabaseClient): Promise<GalleryMark[]> {
+  const { data, error } = await admin.from(MARKS_TABLE).select(MARK_COLUMNS);
   if (error) throw new Error(error.message);
-  return (data ?? []) as ReadyMark[];
-}
-
-/** A copy of the list with each item's mark on it. The list given is not changed (it may be the kept one). */
-export function applyReadyMarks(items: LibraryItem[], marks: ReadyMark[]): LibraryItem[] {
-  const marked = new Set(marks.map((m) => m.item_key));
-  return items.map((item) => (marked.has(dedupeKey(item)) ? { ...item, ready: true } : item));
+  return (data ?? []) as GalleryMark[];
 }
 
 /**
- * Marks one item of the gallery "Marketing ready", or takes the mark back. The item is looked up
- * in the gallery by its id, so a mark always belongs to a file that is in the gallery. Null when
- * no item has that id.
+ * Is a row a mark "Marketing ready"? It is when it says so. A row made before the column
+ * `ready_at` existed was the mark itself, and still is — unless it has since been used for a post.
  */
-export async function setMarketingReady(
-  admin: SupabaseClient,
-  items: LibraryItem[],
-  id: string,
-  ready: boolean,
-  markedBy: string,
-): Promise<{ item: LibraryItem | null; markedBy: string }> {
-  const item = items.find((i) => i.id === id);
-  if (!item) return { item: null, markedBy };
-  const key = dedupeKey(item);
-  if (!ready) {
-    const { error } = await admin.from('render_marketing_ready').delete().eq('item_key', key);
-    if (error) throw new Error(error.message);
-    return { item: { ...item, ready: false }, markedBy };
-  }
-  // The table has its unique rule on item_key (unlike render_gallery.image_url, where the old
-  // button failed on 2026-12-27), so saving again only moves the mark.
-  const { error } = await admin.from('render_marketing_ready').upsert({
-    item_key: key,
+export function isReadyMark(mark: Pick<GalleryMark, 'ready_at' | 'posted_at'>): boolean {
+  return mark.ready_at !== null || mark.posted_at === null;
+}
+
+/** A copy of the list with each item's marks on it. The list given is not changed (it may be the kept one). */
+export function applyGalleryMarks(items: LibraryItem[], marks: GalleryMark[]): LibraryItem[] {
+  const byKey = new Map(marks.map((m) => [m.item_key, m] as const));
+  return items.map((item) => {
+    const mark = byKey.get(dedupeKey(item));
+    if (!mark) return item;
+    const ready = isReadyMark(mark);
+    const posted: PostedInfo | null = mark.posted_at
+      ? { at: mark.posted_at, by: mark.posted_by ?? '', where: mark.posted_where ?? null, link: mark.posted_link ?? null }
+      : null;
+    return ready === item.ready && !posted ? item : { ...item, ready, posted };
+  });
+}
+
+/** The columns that say which file a row is about. */
+function rowOf(item: LibraryItem, by: string, now: string): Record<string, unknown> {
+  return {
+    item_key: dedupeKey(item),
     item_id: item.id,
     url: item.url,
     kind: item.kind,
@@ -683,10 +706,102 @@ export async function setMarketingReady(
     account: item.account || null,
     title: item.title || null,
     item_created_at: item.created_at || null,
-    marked_by: markedBy,
-  }, { onConflict: 'item_key' });
+    marked_by: by,
+    marked_at: now,
+  };
+}
+
+/**
+ * Marks one item of the gallery "Marketing ready", or takes the mark back. The item is looked up
+ * in the gallery by its id, so a mark always belongs to a file that is in the gallery. Null when
+ * no item has that id. Taking the mark back leaves a post that was made with the item.
+ */
+export async function setMarketingReady(
+  admin: SupabaseClient,
+  items: LibraryItem[],
+  id: string,
+  ready: boolean,
+  markedBy: string,
+  now: () => string = () => new Date().toISOString(),
+): Promise<{ item: LibraryItem | null }> {
+  const item = items.find((i) => i.id === id);
+  if (!item) return { item: null };
+  const key = dedupeKey(item);
+  if (!ready) {
+    // A row that says nothing about a post has nothing left to say: it goes.
+    const { error: gone } = await admin.from(MARKS_TABLE).delete().eq('item_key', key).is('posted_at', null);
+    if (gone) throw new Error(gone.message);
+    const { error } = await admin.from(MARKS_TABLE).update({ ready_at: null }).eq('item_key', key);
+    if (error) throw new Error(error.message);
+    return { item: { ...item, ready: false } };
+  }
+  // The table has its unique rule on item_key (unlike render_gallery.image_url, where the old
+  // button failed on 2026-12-27), so saving again only moves the mark.
+  const { error } = await admin.from(MARKS_TABLE).upsert(
+    { ...rowOf(item, markedBy, now()), ready_at: now() },
+    { onConflict: 'item_key' },
+  );
   if (error) throw new Error(error.message);
-  return { item: { ...item, ready: true }, markedBy };
+  return { item: { ...item, ready: true } };
+}
+
+/** The item of the gallery whose file is at this address — the address as the gallery writes it, or another writing of the same Cloudinary file. */
+export function findItemByUrl(items: LibraryItem[], url: string): LibraryItem | null {
+  const wanted = (url ?? '').trim();
+  if (!wanted) return null;
+  const exact = items.find((i) => i.url === wanted);
+  if (exact) return exact;
+  const key = cloudinaryFileKey(wanted);
+  return key ? items.find((i) => cloudinaryFileKey(i.url) === key) ?? null : null;
+}
+
+export interface PostedResult {
+  /** The address as it was given. */
+  url: string;
+  /** Null when no item of the gallery has that file. */
+  item: LibraryItem | null;
+}
+
+/**
+ * Marks items of the gallery "Posted" (used in a post), or takes that back, each found by the
+ * address of its file. An address that is not in the gallery is returned with a null item and
+ * changes nothing.
+ */
+export async function setPosted(
+  admin: SupabaseClient,
+  items: LibraryItem[],
+  urls: string[],
+  posted: boolean,
+  by: string,
+  note: { where: string | null; link: string | null },
+  now: () => string = () => new Date().toISOString(),
+): Promise<{ results: PostedResult[] }> {
+  const results: PostedResult[] = urls.map((url) => ({ url, item: findItemByUrl(items, url) }));
+  const found = [...new Map(results.filter((r) => r.item).map((r) => [dedupeKey(r.item!), r.item!] as const)).values()];
+  for (const item of found) {
+    const key = dedupeKey(item);
+    if (posted) {
+      const { error } = await admin.from(MARKS_TABLE).upsert(
+        { ...rowOf(item, by, now()), posted_at: now(), posted_by: by, posted_where: note.where, posted_link: note.link },
+        { onConflict: 'item_key' },
+      );
+      if (error) throw new Error(error.message);
+    } else {
+      const { error: cleared } = await admin.from(MARKS_TABLE)
+        .update({ posted_at: null, posted_by: null, posted_where: null, posted_link: null })
+        .eq('item_key', key);
+      if (cleared) throw new Error(cleared.message);
+      // Not ready and no longer posted: nothing is said about it, so it has no row. (Left there,
+      // a row without ready_at and without a post would read as a mark made before the column existed.)
+      const { error: gone } = await admin.from(MARKS_TABLE).delete().eq('item_key', key).is('ready_at', null);
+      if (gone) throw new Error(gone.message);
+    }
+  }
+  return {
+    results: results.map((r) => (r.item
+      ? { url: r.url, item: { ...r.item, posted: posted ? { at: now(), by, where: note.where, link: note.link } : null } }
+      : r)),
+  };
 }
 
 export interface ReadyRequest {
@@ -694,6 +809,12 @@ export interface ReadyRequest {
   ready: boolean;
   orgId: string;
 }
+
+function shortText(value: unknown, max: number): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null;
+}
+
+const HTTP_URL = /^https?:\/\/\S+$/i;
 
 /**
  * The body of a request to mark or unmark: `{ id, ready, orgId }`. Null when any of the three is
@@ -709,9 +830,72 @@ export function parseReadyRequest(body: unknown): ReadyRequest | null {
   return { id: id.trim(), ready, orgId: orgId.trim() };
 }
 
-/** Forgets the Cloudinary and catalog lists, so the next request reads them again. */
-export function resetExtrasCache(cache: ExtrasCache = extrasCache): void {
-  cache.items = null;
-  cache.sources = null;
-  cache.at = 0;
+export interface PostedRequest {
+  /** The addresses of the files (as the gallery writes them), or one item's id. */
+  urls: string[];
+  id: string | null;
+  posted: boolean;
+  /** In which post or queue it was used, in a few words. */
+  where: string | null;
+  /** The address of the post, when there is one. */
+  link: string | null;
+  orgId: string | null;
+}
+
+/** At most this many files in one request: a carousel holds ten. */
+export const POSTED_MAX_URLS = 50;
+
+/**
+ * The body of a request to mark files "Posted" or to take that back:
+ * `{ urls: [...], posted, where?, link?, orgId? }` or `{ id, posted, … }`. Null when it is not
+ * well formed, so nothing is marked on a malformed request. A link that is not an address of the
+ * web makes the whole request null.
+ */
+export function parsePostedRequest(body: unknown): PostedRequest | null {
+  if (!body || typeof body !== 'object') return null;
+  const b = body as Record<string, unknown>;
+  if (typeof b.posted !== 'boolean') return null;
+  const orgId = typeof b.orgId === 'string' && b.orgId.trim() ? b.orgId.trim().slice(0, 80) : null;
+  const id = typeof b.id === 'string' && b.id.trim() ? b.id.trim().slice(0, 200) : null;
+  const urls: string[] = [];
+  if (Array.isArray(b.urls)) {
+    if (b.urls.length < 1 || b.urls.length > POSTED_MAX_URLS) return null;
+    for (const u of b.urls) {
+      if (typeof u !== 'string') return null;
+      const t = u.trim();
+      if (!t || t.length > 2000 || !HTTP_URL.test(t)) return null;
+      urls.push(t);
+    }
+  }
+  if (!id && urls.length === 0) return null;
+  let link: string | null = null;
+  if (b.link !== undefined && b.link !== null) {
+    if (typeof b.link !== 'string') return null;
+    const t = b.link.trim();
+    if (!t) link = null;
+    else if (t.length > 2000 || !HTTP_URL.test(t)) return null;
+    else link = t;
+  }
+  // In which post: a few words, or nothing. An empty text is nothing.
+  let where: string | null = null;
+  if (b.where !== undefined && b.where !== null) {
+    if (typeof b.where !== 'string') return null;
+    where = shortText(b.where, 200);
+  }
+  return { urls, id, posted: b.posted, where, link, orgId };
+}
+
+/** May a request that says it comes from `origin` change the marks? Only the portal's own address;
+ * a request that names no origin (a test, a command line) is judged by who is signed in. */
+export function originAllowed(origin: string | null | undefined, appUrl: string | null | undefined): boolean {
+  if (!origin) return true;
+  const own = (appUrl || '').trim().replace(/\/+$/, '');
+  return origin === 'https://portal.empowerbuilding.ai' || (!!own && origin === own);
+}
+
+/** A yes-or-no in the address of a listing: `1` or `true`, `0` or `false`, else no choice. */
+export function parseFlag(raw: string | null): boolean | undefined {
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  return undefined;
 }
