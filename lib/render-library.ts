@@ -1,0 +1,571 @@
+// Render Gallery library — one list of everything the Render Studio made, for every account.
+//
+// Mitch, 2026-12-27: "give esry access to the render studio gallery of all accounts ... it should
+// have all pictures videos and concept cards made by us". The gallery icon in the portal showed
+// only the newest 200 rows of the Render Studio's table and drew videos as broken pictures.
+//
+// Four sources, merged into one list (see app/api/renders/library/route.ts):
+//   1. the Render Studio's own table `renders` (render tool project) — every account, every row:
+//      pictures, the videos made in the studio and the cards of its card maker;
+//   2. Cloudinary videos — the render workflows (n8n) put every video there and record it nowhere else;
+//   3. Cloudinary `concept-cards/final` — the cards of the concept card workflow;
+//   4. catalog cards — `docs/<plan>/concept-card-vN.jpg` in the CRM, made by make_concept_card.py.
+// A source that cannot be read is reported in `sources` and the rest of the list still goes out.
+//
+// The functions below take their data as arguments, so scripts/test-render-library.ts can check
+// them without a network.
+
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
+
+export type LibraryKind = 'picture' | 'video' | 'concept_card';
+
+export const LIBRARY_KINDS: LibraryKind[] = ['picture', 'video', 'concept_card'];
+
+export interface LibraryItem {
+  id: string;
+  kind: LibraryKind;
+  /** The picture, the card, or the video file. */
+  url: string;
+  /** A still frame of a video. */
+  thumb?: string;
+  /** render_studio · cloudinary_video · card_maker · cloudinary_cards · catalog_card */
+  source: string;
+  /** What the Render Studio called it: exterior, interior, remodel, upload, … (null outside the studio). */
+  type: string | null;
+  /** Who made it, as far as it is recorded: Michael, Mitchell, Banks, … Empty when not recorded. */
+  account: string;
+  title: string;
+  prompt: string | null;
+  favorite: boolean;
+  created_at: string;
+}
+
+export interface RenderRow {
+  id: string;
+  created_at: string;
+  render_type: string | null;
+  original_image_url: string | null;
+  enhanced_image_url: string | null;
+  prompt: string | null;
+  profile_id: string | null;
+  is_favorited: boolean | null;
+  metadata?: { cardUrl?: string; projectCode?: string } | null;
+}
+
+export interface CloudResource {
+  public_id: string;
+  resource_type: string;
+  format: string;
+  secure_url: string;
+  created_at: string;
+}
+
+export interface CatalogFolder {
+  folder: string;
+  /** The files inside the folder that are concept cards, e.g. concept-card-v7.jpg, with the date of the file. */
+  files: { name: string; updated_at: string }[];
+}
+
+export interface LibraryFilters {
+  kind?: string;
+  account?: string;
+  type?: string;
+  since?: string;
+  q?: string;
+  favorites?: boolean;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VIDEO_RE = /\.(mp4|webm|mov)(\?|$)/i;
+const NICKNAMES: Record<string, string> = { maca: 'Michael', mitch: 'Mitchell' };
+
+export function isVideoUrl(url: string | null | undefined): boolean {
+  return !!url && VIDEO_RE.test(url);
+}
+
+/** Who made a Render Studio row: a portal user's name, a known nickname, or the profile as written. */
+export function accountName(profileId: string | null | undefined, nameById: Record<string, string> = {}): string {
+  if (!profileId) return '';
+  if (UUID_RE.test(profileId)) return nameById[profileId] ?? 'Unknown';
+  const lower = profileId.toLowerCase();
+  if (NICKNAMES[lower]) return NICKNAMES[lower];
+  return profileId.charAt(0).toUpperCase() + profileId.slice(1);
+}
+
+function titleFromPrompt(prompt: string | null | undefined): string {
+  const text = (prompt ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  return text.length > 120 ? text.slice(0, 117).trimEnd() + '…' : text;
+}
+
+/** One Render Studio row as a library item. Null when the row holds no file at all. */
+export function itemFromRender(row: RenderRow, nameById: Record<string, string> = {}): LibraryItem | null {
+  const cardUrl = row.metadata?.cardUrl || null;
+  const url = row.render_type === 'concept-card'
+    ? cardUrl || row.enhanced_image_url || row.original_image_url
+    : row.enhanced_image_url || row.original_image_url;
+  if (!url) return null;
+
+  const kind: LibraryKind = row.render_type === 'video' || isVideoUrl(url)
+    ? 'video'
+    : row.render_type === 'concept-card' ? 'concept_card' : 'picture';
+
+  return {
+    id: `r:${row.id}`,
+    kind,
+    url,
+    thumb: kind === 'video' && row.original_image_url && !isVideoUrl(row.original_image_url) ? row.original_image_url : undefined,
+    source: row.render_type === 'concept-card' ? 'card_maker' : 'render_studio',
+    type: row.render_type ?? null,
+    account: accountName(row.profile_id, nameById),
+    title: kind === 'video' && row.original_image_url && row.enhanced_image_url ? 'Video made in the Render Studio' : titleFromPrompt(row.prompt),
+    prompt: row.prompt ?? null,
+    favorite: row.is_favorited === true,
+    created_at: row.created_at,
+  };
+}
+
+/** A still frame of a Cloudinary video: the same file as a JPG of its first frame. */
+export function cloudinaryVideoThumb(videoUrl: string): string {
+  return videoUrl
+    .replace('/video/upload/', '/video/upload/so_0/')
+    .replace(/\.(mp4|webm|mov)(\?.*)?$/i, '.jpg');
+}
+
+export function itemFromCloudinaryVideo(res: CloudResource): LibraryItem {
+  const folder = res.public_id.includes('/') ? res.public_id.slice(0, res.public_id.lastIndexOf('/')) : '';
+  return {
+    id: `cl:${res.public_id}`,
+    kind: 'video',
+    url: res.secure_url,
+    thumb: cloudinaryVideoThumb(res.secure_url),
+    source: 'cloudinary_video',
+    type: null,
+    account: '',
+    title: folder ? `Video — ${folder.replace(/\//g, ' ')}` : 'Video',
+    prompt: null,
+    favorite: false,
+    created_at: res.created_at,
+  };
+}
+
+export function itemFromCloudinaryCard(res: CloudResource): LibraryItem {
+  return {
+    id: `cl:${res.public_id}`,
+    kind: 'concept_card',
+    url: res.secure_url,
+    source: 'cloudinary_cards',
+    type: 'concept-card',
+    account: '',
+    title: 'Concept card',
+    prompt: null,
+    favorite: false,
+    created_at: res.created_at,
+  };
+}
+
+/** One word per folder that is a plan name: silverton → Silverton, the-retreat → The Retreat. */
+export function planTitle(folder: string): string {
+  return folder.split(/[-_]+/).filter(Boolean).map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : w)).join(' ');
+}
+
+/**
+ * The newest concept card of each plan folder: the highest `-vN` there is; the file without a
+ * number (concept-card.jpg) only when the folder has no numbered one.
+ */
+export function catalogCards(folders: CatalogFolder[], publicBase: string): LibraryItem[] {
+  const out: LibraryItem[] = [];
+  for (const { folder, files } of folders) {
+    // Only a card at the top of the folder, named as make_concept_card.py names it (a folder of
+    // working files such as blueprint/<date>/concept-cards.png is not a plan's card).
+    const cards = files.filter((f) => /^concept-card(?:-v\d+)?\.(?:jpe?g|png|webp)$/i.test(f.name));
+    if (!cards.length) continue;
+    const version = (f: CatalogFolder['files'][number]) => {
+      const m = /-v(\d+)/i.exec(f.name);
+      return m ? Number(m[1]) : -1;
+    };
+    const best = [...cards].sort((a, b) => version(b) - version(a) || (a.name > b.name ? 1 : -1))[0];
+    const n = version(best);
+    out.push({
+      id: `catalog:${folder}`,
+      kind: 'concept_card',
+      url: `${publicBase.replace(/\/+$/, '')}/${folder.split('/').map(encodeURIComponent).join('/')}/${best.name.split('/').map(encodeURIComponent).join('/')}`,
+      source: 'catalog_card',
+      type: 'concept-card',
+      account: 'Tony',
+      title: `${planTitle(folder)} — concept card${n > 0 ? ` v${n}` : ''}`,
+      prompt: null,
+      favorite: false,
+      created_at: best.updated_at,
+    });
+  }
+  return out;
+}
+
+/**
+ * The part of a Cloudinary address that names the file — the version and the public id — so that
+ * one file written two ways (with and without a transformation such as ac_none,q_auto:best) gets
+ * one key. Null for an address that is not a Cloudinary file.
+ */
+export function cloudinaryFileKey(url: string): string | null {
+  const m = /^https?:\/\/res\.cloudinary\.com\/[^/]+\/(video|image|raw)\/upload\/([^?#]+)/i.exec(url);
+  if (!m) return null;
+  const segments = m[2].split('/');
+  // The version is the first segment that is only "v" and digits; what follows it is the public id.
+  const version = segments.findIndex((s, i) => i < segments.length - 1 && /^v\d+$/.test(s));
+  if (version < 0) return null;
+  const file = segments[segments.length - 1].replace(/\.\w+$/, '');
+  return `${m[1].toLowerCase()}/${[...segments.slice(version, -1), file].join('/').toLowerCase()}`;
+}
+
+export function dedupeKey(item: Pick<LibraryItem, 'kind' | 'url'>): string {
+  return `${item.kind}|${cloudinaryFileKey(item.url) ?? item.url}`;
+}
+
+/**
+ * Joins the lists and sorts them, newest first. When a file is in two lists (a studio video is
+ * also in Cloudinary) the row with the account and the prompt is kept — the earlier argument.
+ */
+export function mergeLibrary(...lists: LibraryItem[][]): LibraryItem[] {
+  const seen = new Set<string>();
+  const out: LibraryItem[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      const key = dedupeKey(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  return out.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : a.id < b.id ? 1 : -1));
+}
+
+/**
+ * One item for one file inside one list. The Render Studio's table keeps a picture in more than
+ * one row when it was saved again (one row starred, the others not): 246 such rows on 2026-12-27.
+ * Of the rows of one file the starred one is kept; else the first, which is the newest when the
+ * list came newest first.
+ */
+export function onePerFile(items: LibraryItem[]): LibraryItem[] {
+  const best = new Map<string, LibraryItem>();
+  for (const item of items) {
+    const key = dedupeKey(item);
+    const have = best.get(key);
+    if (!have || (item.favorite && !have.favorite)) best.set(key, item);
+  }
+  return [...best.values()];
+}
+
+export function countByKind(items: LibraryItem[]): Record<LibraryKind, number> & { total: number } {
+  const counts: Record<LibraryKind, number> & { total: number } = { picture: 0, video: 0, concept_card: 0, total: 0 };
+  for (const item of items) {
+    counts[item.kind] += 1;
+    counts.total += 1;
+  }
+  return counts;
+}
+
+export function countByAccount(items: LibraryItem[]): { account: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (!item.account) continue;
+    counts.set(item.account, (counts.get(item.account) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([account, count]) => ({ account, count })).sort((a, b) => b.count - a.count || a.account.localeCompare(b.account));
+}
+
+export function filterLibrary(items: LibraryItem[], f: LibraryFilters): LibraryItem[] {
+  const kind = (f.kind ?? '').trim().toLowerCase();
+  const account = (f.account ?? '').trim().toLowerCase();
+  const type = (f.type ?? '').trim().toLowerCase();
+  const q = (f.q ?? '').trim().toLowerCase();
+  return items.filter((item) => {
+    if (kind && item.kind !== kind) return false;
+    if (account && item.account.toLowerCase() !== account) return false;
+    if (type && (item.type ?? '').toLowerCase() !== type) return false;
+    if (f.since && item.created_at.slice(0, 10) < f.since) return false;
+    if (f.favorites && !item.favorite) return false;
+    if (q && !`${item.title} ${item.prompt ?? ''} ${item.account}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+export const LIBRARY_DEFAULT_LIMIT = 200;
+export const LIBRARY_MAX_LIMIT = 2000;
+
+/** `limit` as asked, between 1 and the maximum; the default when absent or unreadable. */
+export function parseLimit(raw: string | null): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return LIBRARY_DEFAULT_LIMIT;
+  return Math.min(Math.floor(n), LIBRARY_MAX_LIMIT);
+}
+
+/** `offset` as asked, 0 or more; 0 when absent or unreadable. */
+export function parseOffset(raw: string | null): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.floor(n);
+}
+
+/**
+ * A date as `since` takes it: YYYY-MM-DD from the start of the text. Null for anything else, so a
+ * wrong value widens the list instead of emptying it.
+ */
+export function parseSince(raw: string | null): string | undefined {
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(raw ?? '');
+  return m ? m[1] : undefined;
+}
+
+/** The two people who had the "All Renders" tab before the library existed. */
+const LIBRARY_SESSION_NAMES = ['Mitchell', 'Michael'];
+
+/** May the person signed in to the portal read the whole library? Only Mitchell and Michael. */
+export function sessionMayReadLibrary(name: string | null | undefined): boolean {
+  return !!name && LIBRARY_SESSION_NAMES.includes(name);
+}
+
+function digest(text: string): Buffer {
+  return createHash('sha256').update(text, 'utf8').digest();
+}
+
+/**
+ * Does the request carry the library token of an agent? The comparison takes the same time
+ * whatever was sent. With no token configured nothing matches, so a missing setting never opens
+ * the library.
+ */
+export function tokenMatches(authHeader: string | null | undefined, token: string | null | undefined): boolean {
+  const expected = token ?? '';
+  if (!expected) return false;
+  const sent = authHeader ?? '';
+  const prefix = 'Bearer ';
+  if (!sent.startsWith(prefix)) return false;
+  return timingSafeEqual(digest(sent.slice(prefix.length)), digest(expected));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Reading the four sources. Every dependency is a parameter, so the test runs it against fakes.
+// A source that fails is reported and the other sources still go out.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SourceStatus {
+  ok: boolean;
+  /** How many items this source put in the list. */
+  count: number;
+  /** The studio table only: how many rows it read, before pictures saved twice were made one. */
+  rows?: number;
+  /** Why nothing went out: "not configured" when a setting is missing, else the error. */
+  error?: string;
+}
+
+export interface LibrarySources {
+  renders: SourceStatus;
+  cloudinary_videos: SourceStatus;
+  cloudinary_cards: SourceStatus;
+  catalog_cards: SourceStatus;
+}
+
+export interface LibraryResult {
+  items: LibraryItem[];
+  sources: LibrarySources;
+}
+
+export interface LibraryDeps {
+  /** The portal project (its `portal_users` names the accounts that are portal users). */
+  admin: SupabaseClient;
+  /** The Render Studio's project (its `renders` table). */
+  renderClient: SupabaseClient;
+  cloudinary?: { cloud: string; key: string; secret: string } | null;
+  catalog?: { crmUrl: string; crmKey: string } | null;
+  fetchImpl?: typeof fetch;
+}
+
+const RENDERS_PAGE = 1000;
+/** Cloudinary answers with at most 500 files a page. */
+const CLOUDINARY_PAGE = 500;
+const CLOUD_CARDS_PREFIX = 'concept-cards/final';
+const SOURCE_TIMEOUT_MS = 20000;
+/** The Cloudinary and catalog lists change seldom; the studio table is read on every request. */
+export const EXTRAS_TTL_MS = 5 * 60 * 1000;
+
+export interface ExtrasCache {
+  at: number;
+  items: LibraryItem[] | null;
+  sources: Pick<LibrarySources, 'cloudinary_videos' | 'cloudinary_cards' | 'catalog_cards'> | null;
+}
+
+/** The cache of the server process. Shared by every request of this instance. */
+export const extrasCache: ExtrasCache = { at: 0, items: null, sources: null };
+
+/** Reads one source: its items when it answers, or the reason it did not. Never throws. */
+async function readSource(read: () => Promise<LibraryItem[] | { items: LibraryItem[]; rows: number }>): Promise<{ status: SourceStatus; items: LibraryItem[] }> {
+  try {
+    const read_ = await read();
+    const items = Array.isArray(read_) ? read_ : read_.items;
+    const rows = Array.isArray(read_) ? undefined : read_.rows;
+    return { status: { ok: true, count: items.length, ...(rows === undefined ? {} : { rows }) }, items };
+  } catch (err) {
+    return { status: { ok: false, count: 0, error: err instanceof Error ? err.message : String(err) }, items: [] };
+  }
+}
+
+/** Every row of the Render Studio's table, newest first. One page is at most 1,000 rows. */
+export async function fetchRenders(renderClient: SupabaseClient): Promise<RenderRow[]> {
+  const rows: RenderRow[] = [];
+  for (let offset = 0; ; offset += RENDERS_PAGE) {
+    const { data, error } = await renderClient
+      .from('renders')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .range(offset, offset + RENDERS_PAGE - 1);
+    if (error) throw new Error(error.message);
+    const page = (data ?? []) as unknown as RenderRow[];
+    rows.push(...page);
+    if (page.length < RENDERS_PAGE) break;
+  }
+  return rows;
+}
+
+async function namesOfPortalUsers(admin: SupabaseClient, ids: string[]): Promise<Record<string, string>> {
+  const names: Record<string, string> = {};
+  if (!ids.length) return names;
+  const { data, error } = await admin.from('portal_users').select('id, name').in('id', ids);
+  if (error) throw new Error(error.message);
+  for (const u of (data ?? []) as { id: string; name: string | null }[]) {
+    if (u.name) names[u.id] = u.name;
+  }
+  return names;
+}
+
+/**
+ * The studio's rows as items, one for each file. A portal user whose name cannot be read is
+ * "Unknown", not a reason to fail.
+ */
+export async function readStudioItems(deps: Pick<LibraryDeps, 'admin' | 'renderClient'>): Promise<{ items: LibraryItem[]; rows: number }> {
+  const rows = await fetchRenders(deps.renderClient);
+  const uuidIds = [...new Set(rows.map((r) => r.profile_id).filter((p): p is string => !!p && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p)))];
+  const nameById = await namesOfPortalUsers(deps.admin, uuidIds).catch(() => ({} as Record<string, string>));
+  return { items: onePerFile(rows.map((r) => itemFromRender(r, nameById)).filter((i): i is LibraryItem => !!i)), rows: rows.length };
+}
+
+async function listCloudinary(
+  cloudinary: { cloud: string; key: string; secret: string },
+  resourceType: 'video' | 'image',
+  prefix: string | null,
+  fetchImpl: typeof fetch,
+): Promise<CloudResource[]> {
+  const authorization = 'Basic ' + Buffer.from(`${cloudinary.key}:${cloudinary.secret}`).toString('base64');
+  const base = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudinary.cloud)}/resources/${resourceType}`;
+  const query = `max_results=${CLOUDINARY_PAGE}&fields=public_id,resource_type,format,secure_url,created_at`
+    + (prefix ? `&prefix=${encodeURIComponent(prefix)}` : '');
+  const out: CloudResource[] = [];
+  let url = `${base}?${query}`;
+  for (;;) {
+    const res = await fetchImpl(url, { headers: { Authorization: authorization }, signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS), cache: 'no-store' });
+    if (!res.ok) throw new Error(`Cloudinary answered ${res.status}`);
+    const body = (await res.json()) as { resources?: CloudResource[]; next_cursor?: string };
+    out.push(...(body.resources ?? []));
+    if (!body.next_cursor) break;
+    url = `${base}?${query}&next_cursor=${encodeURIComponent(body.next_cursor)}`;
+  }
+  return out;
+}
+
+interface StorageEntry {
+  id: string | null;
+  name: string;
+  updated_at?: string;
+}
+
+async function listStorageFolder(crmUrl: string, crmKey: string, prefix: string, limit: number, fetchImpl: typeof fetch): Promise<StorageEntry[]> {
+  const res = await fetchImpl(`${crmUrl.replace(/\/+$/, '')}/storage/v1/object/list/docs`, {
+    method: 'POST',
+    headers: { apikey: crmKey, Authorization: `Bearer ${crmKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prefix, limit, offset: 0, sortBy: { column: 'name', order: 'asc' } }),
+    signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+    cache: 'no-store',
+  });
+  if (!res.ok) throw new Error(`the CRM storage answered ${res.status}`);
+  return (await res.json()) as StorageEntry[];
+}
+
+const CATALOG_CARD_NAME = /^concept-card(?:-v\d+)?\.(?:jpe?g|png|webp)$/i;
+
+/** The top folders of the CRM `docs` bucket, each with the concept card files directly inside it. */
+export async function fetchCatalogFolders(catalog: { crmUrl: string; crmKey: string }, fetchImpl: typeof fetch): Promise<CatalogFolder[]> {
+  const top = await listStorageFolder(catalog.crmUrl, catalog.crmKey, '', 1000, fetchImpl);
+  const folders = top.filter((e) => e.id === null && e.name).map((e) => e.name.replace(/\/+$/, ''));
+  const out: CatalogFolder[] = [];
+  // A few folders at a time: about a hundred small requests.
+  for (let i = 0; i < folders.length; i += 12) {
+    const batch = folders.slice(i, i + 12);
+    const listed = await Promise.all(batch.map(async (folder) => {
+      const files = (await listStorageFolder(catalog.crmUrl, catalog.crmKey, `${folder}/`, 500, fetchImpl))
+        .filter((e) => e.id !== null && CATALOG_CARD_NAME.test(e.name))
+        .map((e) => ({ name: e.name, updated_at: e.updated_at ?? '' }));
+      return { folder, files };
+    }));
+    out.push(...listed);
+  }
+  return out;
+}
+
+/**
+ * The whole library. The studio table is read on every call (the portal page refreshes it as work
+ * comes in); the Cloudinary and catalog lists are kept in `cache` for its lifetime.
+ */
+export async function loadRenderLibrary(deps: LibraryDeps, cache: ExtrasCache = extrasCache, now: () => number = Date.now): Promise<LibraryResult> {
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  const studio = await readSource(() => readStudioItems(deps));
+  const sources: LibrarySources = {
+    renders: studio.status,
+    cloudinary_videos: { ok: false, count: 0, error: 'not configured' },
+    cloudinary_cards: { ok: false, count: 0, error: 'not configured' },
+    catalog_cards: { ok: false, count: 0, error: 'not configured' },
+  };
+
+  let extras: LibraryItem[];
+  if (cache.items && cache.sources && now() - cache.at < EXTRAS_TTL_MS) {
+    Object.assign(sources, cache.sources);
+    extras = cache.items;
+  } else {
+    const cloudinary = deps.cloudinary;
+    const catalogCfg = deps.catalog;
+    const [videos, cards, catalog] = await Promise.all([
+      cloudinary
+        ? readSource(async () => (await listCloudinary(cloudinary, 'video', null, fetchImpl)).map(itemFromCloudinaryVideo))
+        : Promise.resolve({ status: sources.cloudinary_videos, items: [] as LibraryItem[] }),
+      cloudinary
+        ? readSource(async () => (await listCloudinary(cloudinary, 'image', CLOUD_CARDS_PREFIX, fetchImpl)).map(itemFromCloudinaryCard))
+        : Promise.resolve({ status: sources.cloudinary_cards, items: [] as LibraryItem[] }),
+      catalogCfg
+        ? readSource(async () => catalogCards(
+            await fetchCatalogFolders(catalogCfg, fetchImpl),
+            `${catalogCfg.crmUrl.replace(/\/+$/, '')}/storage/v1/object/public/docs`,
+          ))
+        : Promise.resolve({ status: sources.catalog_cards, items: [] as LibraryItem[] }),
+    ]);
+    sources.cloudinary_videos = videos.status;
+    sources.cloudinary_cards = cards.status;
+    sources.catalog_cards = catalog.status;
+    extras = [...videos.items, ...cards.items, ...catalog.items];
+    // Only a complete read is kept. A source that failed is read again at the next request,
+    // not held as empty for five minutes.
+    const complete = [videos, cards, catalog].every((s) => s.status.ok || s.status.error === 'not configured');
+    if (complete) {
+      cache.items = extras;
+      cache.sources = { cloudinary_videos: videos.status, cloudinary_cards: cards.status, catalog_cards: catalog.status };
+      cache.at = now();
+    } else {
+      resetExtrasCache(cache);
+    }
+  }
+  return { items: mergeLibrary(studio.items, extras), sources };
+}
+
+/** Forgets the Cloudinary and catalog lists, so the next request reads them again. */
+export function resetExtrasCache(cache: ExtrasCache = extrasCache): void {
+  cache.items = null;
+  cache.sources = null;
+  cache.at = 0;
+}

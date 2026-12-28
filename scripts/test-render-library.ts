@@ -1,0 +1,445 @@
+// Run: node scripts/test-render-library.ts
+// The Render Gallery library: what the list holds (Mitch, 2026-12-27: "all pictures videos and
+// concept cards made by us"), who may read it, and how it is filtered. Every check is written so
+// that it fails when the guard it names is taken out of lib/render-library.ts.
+import assert from 'node:assert/strict';
+import {
+  EXTRAS_TTL_MS,
+  accountName,
+  catalogCards,
+  cloudinaryFileKey,
+  cloudinaryVideoThumb,
+  countByAccount,
+  countByKind,
+  fetchRenders,
+  filterLibrary,
+  isVideoUrl,
+  LIBRARY_DEFAULT_LIMIT,
+  LIBRARY_MAX_LIMIT,
+  itemFromCloudinaryCard,
+  itemFromCloudinaryVideo,
+  itemFromRender,
+  mergeLibrary,
+  onePerFile,
+  parseLimit,
+  parseOffset,
+  parseSince,
+  planTitle,
+  resetExtrasCache,
+  loadRenderLibrary,
+  type ExtrasCache,
+  type LibraryDeps,
+  sessionMayReadLibrary,
+  tokenMatches,
+  type LibraryItem,
+  type RenderRow,
+} from '../lib/render-library.ts';
+
+const names: Record<string, string> = {
+  '8f984616-ab8c-4106-9c44-e86ac7bce9b3': 'Arooba Umar',
+  '19bd12de-ca38-4677-8991-5e2ce115bdd4': 'Mitchell',
+};
+const row = (over: Partial<RenderRow>): RenderRow => ({
+  id: 'row-1',
+  created_at: '2026-12-20T10:00:00+00:00',
+  render_type: 'exterior',
+  original_image_url: 'https://weqooskgyaeryoekbhzi.supabase.co/storage/v1/object/public/renders/uploads/a.png',
+  enhanced_image_url: 'https://res.cloudinary.com/dbyz6clmj/image/upload/v1798407597/home-designs/generated/dzx8.jpg',
+  prompt: '  A modern   barndominio at dusk, with a long   list of details that goes on past one hundred and twenty characters so that the title is cut and the end of it is marked\n',
+  profile_id: 'maca',
+  is_favorited: true,
+  metadata: { profile_id: 'maca' },
+  ...over,
+});
+const CL_VIDEO = 'https://res.cloudinary.com/dbyz6clmj/video/upload/v1796508458/zvmpi3mftjog0ukcjiii.mp4';
+const item = (over: Partial<LibraryItem>): LibraryItem => ({
+  id: 'x',
+  kind: 'picture',
+  url: 'https://example.test/a.jpg',
+  source: 'render_studio',
+  type: 'exterior',
+  account: 'Michael',
+  title: 'A house',
+  prompt: null,
+  favorite: false,
+  created_at: '2026-12-20T10:00:00+00:00',
+  ...over,
+});
+
+// 1. A picture: the enhanced file first, the original only when there is no enhanced one.
+{
+  const it = itemFromRender(row({}), names)!;
+  assert.equal(it.kind, 'picture');
+  assert.equal(it.url, 'https://res.cloudinary.com/dbyz6clmj/image/upload/v1798407597/home-designs/generated/dzx8.jpg');
+  assert.equal(it.source, 'render_studio');
+  assert.equal(it.type, 'exterior');
+  assert.equal(it.favorite, true);
+  assert.ok(it.title.length <= 120 && it.title.endsWith('…'), 'a long prompt is cut to 120 characters and marked as cut');
+  assert.ok(!it.title.includes('  '), 'a title has single spaces');
+  assert.equal(itemFromRender(row({ enhanced_image_url: null }), names)!.url, row({}).original_image_url);
+  assert.equal(itemFromRender(row({ enhanced_image_url: null, original_image_url: null }), names), null, 'a row without a file is not an item');
+}
+
+// 2. A video: the studio's own video rows, and any row whose file is a video.
+{
+  const video = itemFromRender(row({ render_type: 'video', enhanced_image_url: CL_VIDEO, prompt: '' }), names)!;
+  assert.equal(video.kind, 'video');
+  assert.equal(video.url, CL_VIDEO);
+  assert.equal(video.thumb, row({}).original_image_url, 'the still it was made from is the thumbnail');
+  const sniffed = itemFromRender(row({ render_type: 'upload', enhanced_image_url: null, original_image_url: 'https://x.test/a.mov' }), names)!;
+  assert.equal(sniffed.kind, 'video', 'a .mov is a video whatever the row says');
+  const still = itemFromRender(row({ render_type: 'video', original_image_url: CL_VIDEO }), names)!;
+  assert.equal(still.thumb, undefined, 'a video made from another video has no still');
+  assert.equal(isVideoUrl('https://x.test/a.mp4?x=1'), true);
+  assert.equal(isVideoUrl('https://x.test/a.jpg'), false);
+  assert.equal(isVideoUrl(null), false);
+}
+
+// 3. A concept card of the studio's card maker: the card it finished, else its picture.
+{
+  const cardUrl = 'https://weqooskgyaeryoekbhzi.supabase.co/storage/v1/object/public/renders/concept-cards/49a43f66.png';
+  const card = itemFromRender(row({ render_type: 'concept-card', enhanced_image_url: null, metadata: { status: 'done', cardUrl } }), names)!;
+  assert.equal(card.kind, 'concept_card');
+  assert.equal(card.url, cardUrl);
+  assert.equal(card.source, 'card_maker');
+  assert.equal(card.type, 'concept-card');
+  const older = itemFromRender(row({ render_type: 'concept-card', metadata: {} }), names)!;
+  assert.equal(older.kind, 'concept_card');
+  assert.equal(older.url, row({}).enhanced_image_url, 'a card row without a finished card shows its own picture');
+}
+
+// 4. Who made it.
+{
+  assert.equal(accountName('maca'), 'Michael');
+  assert.equal(accountName('mitch'), 'Mitchell');
+  assert.equal(accountName('banks'), 'Banks');
+  assert.equal(accountName('8f984616-ab8c-4106-9c44-e86ac7bce9b3', names), 'Arooba Umar');
+  assert.equal(accountName('19bd12de-ca38-4677-8991-5e2ce115bdd4', names), 'Mitchell');
+  assert.equal(accountName('11111111-2222-4333-8444-555555555555', names), 'Unknown', 'a portal user who is gone is Unknown, not a number');
+  assert.equal(accountName(null), '');
+  assert.equal(accountName(undefined), '');
+  assert.equal(itemFromRender(row({ profile_id: null }), names)!.account, '');
+}
+
+// 5. Cloudinary: a video with a still frame, a card, and one key for one file written two ways.
+{
+  const v = itemFromCloudinaryVideo({ public_id: 'concept-cards/videos/titan', resource_type: 'video', format: 'mp4', secure_url: CL_VIDEO, created_at: '2026-12-05T22:07:00Z' });
+  assert.equal(v.kind, 'video');
+  assert.equal(v.url, CL_VIDEO);
+  assert.equal(v.thumb, 'https://res.cloudinary.com/dbyz6clmj/video/upload/so_0/v1796508458/zvmpi3mftjog0ukcjiii.jpg');
+  assert.equal(v.account, '', 'Cloudinary does not record who made it');
+  assert.match(v.title, /concept-cards videos/);
+  const c = itemFromCloudinaryCard({ public_id: 'concept-cards/final/abc', resource_type: 'image', format: 'jpg', secure_url: 'https://res.cloudinary.com/dbyz6clmj/image/upload/v1/concept-cards/final/abc.jpg', created_at: '2026-12-01T00:00:00Z' });
+  assert.equal(c.kind, 'concept_card');
+  assert.equal(c.source, 'cloudinary_cards');
+  assert.equal(cloudinaryVideoThumb('https://res.cloudinary.com/dbyz6clmj/video/upload/ac_none,q_auto:best/v12/abc.mp4'), 'https://res.cloudinary.com/dbyz6clmj/video/upload/so_0/ac_none,q_auto:best/v12/abc.jpg');
+  assert.equal(
+    cloudinaryFileKey('https://res.cloudinary.com/dbyz6clmj/video/upload/ac_none,q_auto:best/v1796508458/zvmpi3mftjog0ukcjiii.mp4'),
+    cloudinaryFileKey(CL_VIDEO),
+  );
+  assert.equal(cloudinaryFileKey('https://res.cloudinary.com/dbyz6clmj/image/upload/v1797926518/home-designs/edits/wkut.jpg'), 'image/v1797926518/home-designs/edits/wkut');
+  assert.equal(cloudinaryFileKey('https://weqooskgyaeryoekbhzi.supabase.co/storage/v1/object/public/renders/a.png'), null);
+}
+
+// 6. Catalog cards: one per plan, the highest numbered version, the plain file only when there is no numbered one.
+{
+  const base = 'https://crm.test/storage/v1/object/public/docs';
+  const cards = catalogCards(
+    [
+      { folder: 'silverton', files: [{ name: 'concept-card-v8.jpg', updated_at: '2026-12-05T01:00:00Z' }, { name: 'concept-card-v9.jpg', updated_at: '2026-12-06T04:40:56Z' }, { name: 'fp1.webp', updated_at: '2026-12-01T00:00:00Z' }] },
+      { folder: 'live_oak', files: [{ name: 'concept-card.jpg', updated_at: '2026-12-20T17:54:06Z' }, { name: 'base.jpg', updated_at: '2026-12-20T10:00:00Z' }] },
+      { folder: 'blueprint', files: [{ name: 'the-retreat-20261128', updated_at: '2026-12-01T00:00:00Z' }, { name: 'sheet-01.pdf', updated_at: '2026-12-01T00:00:00Z' }] },
+      { folder: 'ads', files: [] },
+      { folder: 'stonebridge', files: [{ name: 'concept-cards.png', updated_at: '2026-12-01T00:00:00Z' }] },
+    ],
+    base + '/',
+  );
+  assert.equal(cards.length, 2, 'a folder without a card named as the card script names it gives no card');
+  const [silverton, liveOak] = cards;
+  assert.equal(silverton.url, `${base}/silverton/concept-card-v9.jpg`);
+  assert.equal(silverton.title, 'Silverton — concept card v9');
+  assert.equal(silverton.created_at, '2026-12-06T04:40:56Z', 'the date is the date of the chosen file');
+  assert.equal(silverton.kind, 'concept_card');
+  assert.equal(silverton.source, 'catalog_card');
+  assert.equal(liveOak.url, `${base}/live_oak/concept-card.jpg`);
+  assert.equal(liveOak.title, 'Live Oak — concept card');
+  assert.equal(catalogCards([{ folder: 'x y', files: [{ name: 'concept-card.jpg', updated_at: '2026-01-01T00:00:00Z' }] }], base)[0].url, `${base}/x%20y/concept-card.jpg`);
+  assert.equal(planTitle('the-retreat'), 'The Retreat');
+  assert.equal(planTitle('live_oak'), 'Live Oak');
+}
+
+// 7. The merged list: one entry for one file, the row with its maker kept, newest first.
+{
+  const studio = itemFromRender(row({ render_type: 'video', enhanced_image_url: CL_VIDEO, prompt: '' }), names)!;
+  const sameFile = itemFromCloudinaryVideo({ public_id: 'zvmpi3mftjog0ukcjiii', resource_type: 'video', format: 'mp4', secure_url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/ac_none,q_auto:best/v1796508458/zvmpi3mftjog0ukcjiii.mp4', created_at: studio.created_at });
+  const older = item({ id: 'older', created_at: '2026-12-01T00:00:00Z' });
+  const merged = mergeLibrary([studio, older], [sameFile]);
+  assert.equal(merged.length, 2, 'the studio video and the same file from Cloudinary are one item');
+  assert.equal(merged[0].id, 'r:row-1');
+  assert.equal(merged[0].account, 'Michael', 'the row that knows its maker is the one kept');
+  assert.equal(merged[1].id, 'older', 'newest first');
+}
+
+// 7b. One picture saved in two rows of the studio table is one item, the starred row.
+{
+  const same = 'https://res.cloudinary.com/dbyz6clmj/image/upload/v1/home-designs/generated/same.jpg';
+  const starredOlder = item({ id: 'r:older', url: same, created_at: '2026-12-21T20:58:48Z', favorite: true, prompt: 'kept' });
+  const plainNewer = item({ id: 'r:newer', url: same, created_at: '2026-12-21T21:02:10Z' });
+  const other = item({ id: 'r:other', url: 'https://res.cloudinary.com/dbyz6clmj/image/upload/v1/home-designs/generated/other.jpg' });
+  const one = onePerFile([plainNewer, starredOlder, other]);
+  assert.equal(one.length, 2, 'two rows of one file give one item');
+  assert.equal(one.find((i) => i.url === same)!.id, 'r:older', 'the starred row is the one kept');
+  assert.equal(one.find((i) => i.url === same)!.prompt, 'kept');
+  const newest = onePerFile([item({ id: 'a', url: same }), item({ id: 'b', url: same })]);
+  assert.equal(newest.length, 1);
+  assert.equal(newest[0].id, 'a', 'without a starred row the first of the list is kept');
+  const twoKinds = onePerFile([item({ id: 'v', kind: 'video', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/v1/x.mp4' }), item({ id: 'p', url: 'https://res.cloudinary.com/dbyz6clmj/video/upload/v1/x.mp4' })]);
+  assert.equal(twoKinds.length, 2, 'the key has the kind in it');
+}
+
+// 8. Filters.
+{
+  const items = [
+    item({ id: 'p1' }),
+    item({ id: 'v1', kind: 'video', url: CL_VIDEO, account: 'Mitchell', created_at: '2026-11-15T00:00:00Z' }),
+    item({ id: 'c1', kind: 'concept_card', account: '', created_at: '2026-12-25T00:00:00Z', favorite: true }),
+    item({ id: 'p2', type: 'interior', account: 'Banks', created_at: '2026-10-01T00:00:00Z', prompt: 'A kitchen with brass taps' }),
+  ];
+  assert.deepEqual(filterLibrary(items, {}).map((i) => i.id), ['p1', 'v1', 'c1', 'p2'], 'no filter: the list as it came');
+  assert.deepEqual(filterLibrary(items, { kind: 'video' }).map((i) => i.id), ['v1']);
+  assert.deepEqual(filterLibrary(items, { kind: 'concept_card' }).map((i) => i.id), ['c1']);
+  assert.deepEqual(filterLibrary(items, { account: 'mitchell' }).map((i) => i.id), ['v1'], 'an account is matched without regard to case');
+  assert.deepEqual(filterLibrary(items, { account: 'Banks' }).map((i) => i.id), ['p2']);
+  assert.deepEqual(filterLibrary(items, { type: 'interior' }).map((i) => i.id), ['p2']);
+  assert.deepEqual(filterLibrary(items, { since: '2026-12-01' }).map((i) => i.id), ['p1', 'c1']);
+  assert.deepEqual(filterLibrary(items, { favorites: true }).map((i) => i.id), ['c1']);
+  assert.deepEqual(filterLibrary(items, { q: 'brass' }).map((i) => i.id), ['p2'], 'a search reads the prompt');
+  assert.deepEqual(filterLibrary(items, { q: 'banks' }).map((i) => i.id), ['p2'], 'a search reads the maker');
+  assert.deepEqual(filterLibrary(items, { kind: 'picture', since: '2026-11-01', q: 'house' }).map((i) => i.id), ['p1']);
+  assert.deepEqual(filterLibrary(items, { kind: 'nope' }), []);
+  assert.deepEqual(countByKind(items), { picture: 2, video: 1, concept_card: 1, total: 4 });
+  assert.deepEqual(
+    countByAccount(items),
+    [{ account: 'Banks', count: 1 }, { account: 'Michael', count: 1 }, { account: 'Mitchell', count: 1 }],
+    'the most first, then by name; items without a maker are not counted under an empty name',
+  );
+}
+
+// 9. The numbers of a request.
+{
+  assert.equal(parseLimit(null), LIBRARY_DEFAULT_LIMIT);
+  assert.equal(parseLimit('abc'), LIBRARY_DEFAULT_LIMIT);
+  assert.equal(parseLimit('0'), LIBRARY_DEFAULT_LIMIT);
+  assert.equal(parseLimit('-5'), LIBRARY_DEFAULT_LIMIT);
+  assert.equal(parseLimit('50.7'), 50);
+  assert.equal(parseLimit('999999'), LIBRARY_MAX_LIMIT);
+  assert.equal(parseOffset(null), 0);
+  assert.equal(parseOffset('-3'), 0);
+  assert.equal(parseOffset('40.9'), 40);
+  assert.equal(parseSince('2026-12-01'), '2026-12-01');
+  assert.equal(parseSince('2026-12-01T05:00:00Z'), '2026-12-01');
+  assert.equal(parseSince('yesterday'), undefined, 'a date that is not a date widens the list');
+  assert.equal(parseSince(null), undefined);
+}
+
+// 10. Who may read the library.
+{
+  const token = 'token-abcdef';
+  assert.equal(tokenMatches('Bearer token-abcdef', token), true);
+  assert.equal(tokenMatches('Bearer TOKEN-ABCDEF', token), false);
+  assert.equal(tokenMatches('Bearer token-abcdef ', token), false);
+  assert.equal(tokenMatches('token-abcdef', token), false, 'the word Bearer is part of the credential');
+  assert.equal(tokenMatches('Basic token-abcdef', token), false);
+  assert.equal(tokenMatches('Bearer token-abcde', token), false);
+  assert.equal(tokenMatches('', token), false);
+  assert.equal(tokenMatches(null, token), false);
+  assert.equal(tokenMatches('Bearer ', token), false);
+  // No token configured: nothing matches, not even a header that says "Bearer " alone.
+  assert.equal(tokenMatches('Bearer ', undefined), false);
+  assert.equal(tokenMatches('Bearer ', ''), false);
+  assert.equal(tokenMatches(null, null), false);
+  assert.equal(sessionMayReadLibrary('Mitchell'), true);
+  assert.equal(sessionMayReadLibrary('Michael'), true);
+  assert.equal(sessionMayReadLibrary('mitchell'), false, 'the two names are written exactly');
+  assert.equal(sessionMayReadLibrary('Michael Wells'), false);
+  assert.equal(sessionMayReadLibrary('Larry'), false);
+  assert.equal(sessionMayReadLibrary(null), false);
+}
+
+// 11. Reading the four sources against fakes: pages, failures, what is not configured, the cache.
+{
+  type Reply = { status: number; body: unknown };
+  type Call = { url: string; init?: RequestInit };
+  const fakeFetch = (routes: { match: RegExp; reply: Reply | ((url: string) => Reply) }[]) => {
+    const calls: Call[] = [];
+    const fn = (async (url: string | URL | Request, init?: RequestInit) => {
+      const text = String(url);
+      calls.push({ url: text, init });
+      const route = routes.find((r) => r.match.test(text));
+      if (!route) return new Response('no route', { status: 599 });
+      const reply = typeof route.reply === 'function' ? route.reply(text) : route.reply;
+      return new Response(JSON.stringify(reply.body), { status: reply.status, headers: { 'Content-Type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    return { fn, calls };
+  };
+  const crmFetch = () => fakeFetch([
+    { match: /storage\/v1\/object\/list\/docs$/, reply: { status: 200, body: [{ id: null, name: 'silverton' }, { id: null, name: 'ads' }, { id: 'f1', name: 'readme.txt' }] } },
+    { match: /never/, reply: { status: 200, body: [] } },
+  ]);
+  const storageFetch = (folders: Record<string, unknown[]>) => {
+    const { fn, calls } = fakeFetch([]);
+    const real = (async (url: string | URL | Request, init?: RequestInit) => {
+      const text = String(url);
+      calls.push({ url: text, init });
+      const prefix = JSON.parse(String(init?.body ?? '{}')).prefix as string;
+      const body = prefix === '' ? [{ id: null, name: 'silverton' }, { id: null, name: 'ads' }, { id: 'f1', name: 'readme.txt' }] : (folders[prefix] ?? []);
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    return { fn: real, calls };
+  };
+  const cloudinaryFetch = (first: Reply, second?: Reply) => {
+    const { fn, calls } = fakeFetch([
+      {
+        // The page asked for by its cursor: the first page without one, else the second.
+        match: /api\.cloudinary\.com\/v1_1\/barn\/resources\/video/,
+        reply: (url) => (url.includes('next_cursor=') ? (second ?? { status: 200, body: { resources: [] } }) : first),
+      },
+      {
+        match: /api\.cloudinary\.com\/v1_1\/barn\/resources\/image/,
+        reply: { status: 200, body: { resources: [{ public_id: 'concept-cards/final/a', resource_type: 'image', format: 'jpg', secure_url: 'https://res.cloudinary.com/barn/image/upload/v1/concept-cards/final/a.jpg', created_at: '2026-12-01T00:00:00Z' }] } },
+      },
+    ]);
+    return { fn, calls };
+  };
+
+  // The studio table: three pages of 1,000, 1,000 and 677 rows, newest first.
+  const mk = (i: number): RenderRow => row({
+    id: `row-${i}`,
+    created_at: new Date(Date.UTC(2026, 11, 27, 0, 0, 0) - i * 1000).toISOString(),
+    enhanced_image_url: `https://res.cloudinary.com/dbyz6clmj/image/upload/v1798407597/home-designs/generated/g${i}.jpg`,
+    profile_id: i % 3 === 0 ? '19bd12de-ca38-4677-8991-5e2ce115bdd4' : 'maca',
+  });
+  // 2,677 pictures, and one of them saved in a second row that is newer and not starred.
+  const studioRows = [...Array.from({ length: 2677 }, (_, i) => mk(i)), mk(5)];
+  const ranges: [number, number][] = [];
+  const renderClient = (fail = false) => ({
+    from(table: string) {
+      assert.equal(table, 'renders');
+      return {
+        select() { return this; },
+        order() { return this; },
+        async range(from: number, to: number) {
+          ranges.push([from, to]);
+          if (fail) return { data: null, error: { message: 'relation "renders" does not exist' } };
+          return { data: studioRows.slice(from, to + 1), error: null };
+        },
+      };
+    },
+  });
+  const adminCalls: string[][] = [];
+  const admin = {
+    from(table: string) {
+      assert.equal(table, 'portal_users');
+      return {
+        select() { return this; },
+        in(_column: string, ids: string[]) {
+          adminCalls.push(ids);
+          return { data: [{ id: '19bd12de-ca38-4677-8991-5e2ce115bdd4', name: 'Mitchell' }], error: null };
+        },
+      };
+    },
+  };
+  assert.equal((await fetchRenders(renderClient() as never)).length, 2678, 'the whole table, page after page');
+  assert.deepEqual(ranges, [[0, 999], [1000, 1999], [2000, 2999]], 'pages of 1,000 until a short page, and no page after it');
+
+  const video500 = Array.from({ length: 500 }, (_, i) => ({ public_id: `v${i}`, resource_type: 'video', format: 'mp4', secure_url: `https://res.cloudinary.com/barn/video/upload/v1/v${i}.mp4`, created_at: '2026-12-01T00:00:00Z' }));
+  const cf = cloudinaryFetch(
+    { status: 200, body: { resources: video500, next_cursor: 'abc' } },
+    { status: 200, body: { resources: [{ public_id: 'last', resource_type: 'video', format: 'mp4', secure_url: 'https://res.cloudinary.com/barn/video/upload/v1/last.mp4', created_at: '2026-12-01T00:00:00Z' }] } },
+  );
+  // In silverton/: the card, a working file, and a FOLDER that is named like a newer card.
+  const sf = storageFetch({
+    'silverton/': [
+      { id: 's9', name: 'concept-card-v9.jpg', updated_at: '2026-12-06T04:40:56Z' },
+      { id: 's8', name: 'concept-card-v8.jpg', updated_at: '2026-12-05T01:00:00Z' },
+      { id: 'w1', name: 'base-widen-input.jpg', updated_at: '2026-12-05T01:00:00Z' },
+      { id: null, name: 'concept-card-v12.jpg', updated_at: '2026-12-07T00:00:00Z' },
+    ],
+    'ads/': [],
+  });
+  // Cloudinary's calls go to the Cloudinary fake, the CRM's to the CRM fake.
+  const both = (async (...a: unknown[]) => (String(a[0]).includes('cloudinary') ? (cf.fn as never)(...a) : (sf.fn as never)(...a))) as never;
+  const cache: ExtrasCache = { at: 0, items: null, sources: null };
+  let clock = 1_000_000;
+  const deps = { admin, renderClient: renderClient(), cloudinary: { cloud: 'barn', key: 'k', secret: 's' }, catalog: { crmUrl: 'https://crm.test', crmKey: 'crm-key' } } as unknown as LibraryDeps;
+
+  const first = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => clock);
+  assert.deepEqual(first.sources.renders, { ok: true, count: 2677, rows: 2678 }, 'every row is read; a picture saved twice is one item');
+  assert.deepEqual(first.sources.cloudinary_videos, { ok: true, count: 501 }, 'a second page is asked for when Cloudinary names a next cursor');
+  assert.ok(cf.calls.some((c) => c.url.includes('next_cursor=abc') && c.url.includes('resources/video')));
+  assert.ok(cf.calls.find((c) => c.url.includes('resources/video'))!.url.includes('max_results=500'));
+  assert.equal(first.sources.cloudinary_cards.count, 1);
+  assert.equal(first.sources.catalog_cards.count, 1);
+  assert.ok(first.sources.catalog_cards.ok);
+  assert.equal(cf.calls.filter((c) => c.url.includes('resources/image')).length, 1);
+  assert.ok(cf.calls.find((c) => c.url.includes('resources/image'))!.url.includes('prefix=concept-cards%2Ffinal'), 'the cards are asked for by their folder');
+  assert.equal(adminCalls.length, 1);
+  assert.deepEqual(adminCalls[0], ['19bd12de-ca38-4677-8991-5e2ce115bdd4'], 'every portal user of the table is named in one request');
+  assert.equal(first.items.length, 2677 + 501 + 1 + 1, 'four sources, nothing dropped: ' + JSON.stringify(first.sources));
+  assert.ok(first.items.some((i) => i.source === 'catalog_card' && i.title === 'Silverton — concept card v9'));
+  assert.equal(new Set(first.items.map((i) => i.id)).size, first.items.length, 'no item is in the list twice');
+  assert.deepEqual(countByKind(first.items), { picture: 2677, video: 501, concept_card: 2, total: 3180 });
+
+  // Inside the lifetime of the cache the studio table is read again; Cloudinary and the CRM are not.
+  clock += 1000;
+  const cloudCallsBefore = cf.calls.length;
+  const storageCallsBefore = sf.calls.length;
+  const second = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => clock);
+  assert.equal(second.items.length, first.items.length);
+  assert.equal(cf.calls.length - cloudCallsBefore, 0, 'Cloudinary is not asked again inside the cache lifetime');
+  assert.equal(sf.calls.length - storageCallsBefore, 0, 'the CRM is not asked again inside the cache lifetime');
+
+  // After it, they are.
+  clock += EXTRAS_TTL_MS + 1;
+  resetExtrasCache(cache);
+  const third = await loadRenderLibrary({ ...deps, fetchImpl: both }, cache, () => clock);
+  assert.ok(cf.calls.length - cloudCallsBefore >= 2, 'Cloudinary is asked again after the cache lifetime');
+  assert.equal(third.items.length, first.items.length);
+
+  // A studio table that cannot be read is reported; the other sources still go out.
+  const broken = await loadRenderLibrary({ ...deps, renderClient: renderClient(true) as never, fetchImpl: both }, { at: 0, items: null, sources: null }, () => clock);
+  assert.deepEqual(broken.sources.renders, { ok: false, count: 0, error: 'relation "renders" does not exist' });
+  assert.equal(broken.items.length, 503);
+
+  // Nothing configured for Cloudinary or the CRM: said so, and nothing is asked.
+  const none = fakeFetch([]);
+  const bare = await loadRenderLibrary({ admin, renderClient: renderClient() as never, fetchImpl: none.fn }, { at: 0, items: null, sources: null }, () => clock);
+  assert.deepEqual(bare.sources, {
+    renders: { ok: true, count: 2677, rows: 2678 },
+    cloudinary_videos: { ok: false, count: 0, error: 'not configured' },
+    cloudinary_cards: { ok: false, count: 0, error: 'not configured' },
+    catalog_cards: { ok: false, count: 0, error: 'not configured' },
+  });
+  assert.equal(none.calls.length, 0, 'with nothing configured no request leaves the server');
+  assert.equal(bare.items.length, 2677);
+  assert.equal(bare.sources.renders.rows, 2678);
+
+  // Cloudinary refuses the key: said so, the rest still goes out, and the failed read replaces
+  // the good list that was kept before, instead of leaving it to stand for five more minutes.
+  const refusedCache: ExtrasCache = { at: 0, items: null, sources: null };
+  await loadRenderLibrary({ ...deps, fetchImpl: both }, refusedCache, () => clock);
+  assert.equal(refusedCache.items?.length, 503, 'a complete read is kept');
+  clock += EXTRAS_TTL_MS + 1;
+  const refused = cloudinaryFetch({ status: 401, body: { message: 'invalid' } });
+  const withRefusal = (async (...a: unknown[]) => (String(a[0]).includes('cloudinary') ? (refused.fn as never)(...a) : (sf.fn as never)(...a))) as never;
+  const r1 = await loadRenderLibrary({ ...deps, fetchImpl: withRefusal }, refusedCache, () => clock);
+  assert.equal(r1.sources.cloudinary_videos.error, 'Cloudinary answered 401');
+  assert.equal(r1.sources.cloudinary_videos.ok, false);
+  assert.equal(r1.items.filter((i) => i.source === 'catalog_card').length, 1, 'the catalog cards still go out');
+  assert.equal(r1.items.filter((i) => i.kind === 'video').length, 0, 'a refused source adds nothing');
+  assert.equal(refusedCache.items, null, 'a failed read is not kept in place of the list that was there');
+  assert.ok(refused.calls.length >= 2, 'Cloudinary was asked again once the kept list was old');
+  void crmFetch;
+}
+
+console.log('test-render-library: 11 checks passed');
