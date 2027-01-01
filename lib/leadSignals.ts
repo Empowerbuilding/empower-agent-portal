@@ -74,6 +74,7 @@ export const LEAD_LABELS: Record<LeadFactKind, Record<string, string>> = {
     facebook_lead_ad: 'Facebook ad',
     calendar_booking: 'Calendar booking',
     floor_plan_archive: 'Plan browsing',
+    site_studio: 'Site Studio',
     barnhaus_contact: 'Website contact form',
     barnhaus_store_contact: 'Store contact form',
     style_swap: 'Style Swap',

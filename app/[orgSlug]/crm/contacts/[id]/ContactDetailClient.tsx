@@ -165,7 +165,7 @@ export default function ContactDetailClient({
   const [savingClientType, setSavingClientType] = useState(false);
 
   // Lead source editing
-  const LEAD_SOURCES = ['facebook_lead_ad','referral','cost_calc','shopify_cost_calc','guide_download','empower_website','barnhaus_contact','barnhaus_store_contact','shopify_order','calendar_booking','shopify_calendar_booking','direct_phone_call','floor_plan_archive','design_concierge','trade_show','other'];
+  const LEAD_SOURCES = ['facebook_lead_ad','referral','cost_calc','shopify_cost_calc','guide_download','empower_website','barnhaus_contact','barnhaus_store_contact','shopify_order','calendar_booking','shopify_calendar_booking','direct_phone_call','floor_plan_archive','site_studio','design_concierge','trade_show','other'];
   const [editLeadSource, setEditLeadSource] = useState(false);
   const [leadSource, setLeadSource] = useState(contactData.lead_source ?? '');
 

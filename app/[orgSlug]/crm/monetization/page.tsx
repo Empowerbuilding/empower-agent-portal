@@ -6,7 +6,7 @@ import MonetizationClient from './MonetizationClient';
 
 // Consumer capture sources only — matches CRM /api/monetization
 const CONSUMER_SOURCES = [
-  'facebook_lead_ad', 'cost_calc', 'floor_plan_archive', 'shopify_cost_calc',
+  'facebook_lead_ad', 'cost_calc', 'site_studio', 'floor_plan_archive', 'shopify_cost_calc',
   'calendar_booking', 'barnhaus_contact', 'empower_facebook_lead_ad', 'guide_download',
   'shopify_order', 'barnhaus_store_contact', 'style_swap', 'shopify_store_modification',
   'direct_phone_call', 'referral', 'design_concierge', 'tradeshow', 'trade_show',
